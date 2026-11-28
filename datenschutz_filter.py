@@ -7,6 +7,7 @@ und wird nirgends gespeichert.
 Start:  python datenschutz_filter.py
 """
 
+import base64
 import contextlib
 import ctypes
 import http.client
@@ -645,11 +646,93 @@ try {
   $doc = Rufe $word.Documents 'Open' @($pfad, $false, $true, $false, 'kein-kennwort', $m, $m,
                                        $m, $m, $m, $m, $false)
   $teile = New-Object System.Collections.Generic.List[string]
+  $links = New-Object System.Collections.Generic.List[string]
   foreach ($story in $doc.StoryRanges) {
     $s = $story
-    while ($s) { $teile.Add([string]$s.Text); $s = $s.NextStoryRange }
+    while ($s) {
+      $teile.Add([string]$s.Text)
+      foreach ($h in $s.Hyperlinks) { if ($h.Address) { $links.Add([string]$h.Address) } }
+      $s = $s.NextStoryRange
+    }
   }
-  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $true; teile = $teile.ToArray() } -Compress))
+  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $true; teile = $teile.ToArray();
+                                                         links = $links.ToArray() } -Compress))
+} catch {
+  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $false; fehler = $_.Exception.Message } -Compress))
+} finally {
+  if ($doc) { try { Rufe $doc 'Close' @(0) | Out-Null } catch {} }
+  if ($eigenes.Count) { try { Rufe $word 'Quit' @(0) | Out-Null } catch {} }
+  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word)
+}
+"""
+
+# Speichern: Word ersetzt im Dokument selbst (Layout bleibt) und speichert DOCX und PDF
+_WORD_SPEICHERN = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+function Rufe($obj, $name, [object[]]$werte) {
+  [System.__ComObject].InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $obj, $werte)
+}
+# Word-Suche: ^ verdoppeln; ein Leerzeichen trifft auch geschützte Leerzeichen (^w)
+function Suchtext([string]$t) { ($t -replace '\^', '^^') -replace ' ', '^w' }
+function Ersatztext([string]$t) { $t -replace '\^', '^^' }
+$pfad = '<<PFAD>>'
+$zielDocx = '<<DOCX>>'
+$zielPdf = '<<PDF>>'
+$paare = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('<<PAARE>>')) | ConvertFrom-Json
+$alte = @($paare | ForEach-Object { ([string]$_[0]).ToLower() })
+$vorher = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$word = New-Object -ComObject Word.Application
+$eigenes = @(Get-Process WINWORD -ErrorAction SilentlyContinue |
+             Where-Object { $vorher -notcontains $_.Id } | ForEach-Object { $_.Id })
+[Console]::Out.WriteLine('PID ' + ($eigenes -join ','))
+[Console]::Out.Flush()
+$doc = $null
+try {
+  $word.Visible = $false
+  $word.DisplayAlerts = 0
+  $m = [Type]::Missing
+  $doc = Rufe $word.Documents 'Open' @($pfad, $false, $true, $false, 'kein-kennwort', $m, $m,
+                                       $m, $m, $m, $m, $false)
+  # Überarbeitungen annehmen und Kommentare löschen: dort können sonst Namen versteckt sein
+  $doc.TrackRevisions = $false
+  try { $doc.Revisions.AcceptAll() } catch {}
+  try { $doc.DeleteAllComments() } catch {}
+  $geschichten = New-Object System.Collections.Generic.List[object]
+  foreach ($story in $doc.StoryRanges) {
+    $s = $story
+    while ($s) { $geschichten.Add($s); $s = $s.NextStoryRange }
+  }
+  # Links entfernen, die auf die Person zeigen: E-Mail, Profilseiten oder echte Angaben.
+  # Nur der Link verschwindet, der sichtbare Text bleibt (und wird unten ersetzt).
+  $profile = 'mailto:|linkedin\.|xing\.|facebook\.|instagram\.|twitter\.|//x\.com|github\.|tiktok\.|wa\.me|t\.me/|skype:|tel:'
+  $links = 0
+  foreach ($s in $geschichten) {
+    for ($i = $s.Hyperlinks.Count; $i -ge 1; $i--) {
+      $h = $s.Hyperlinks.Item($i)
+      $ziel = ([string]$h.Address + ' ' + [string]$h.SubAddress + ' ' + [string]$h.TextToDisplay).ToLower()
+      $treffer = ($ziel -match $profile) -or @($alte | Where-Object { $_ -and $ziel.Contains($_) }).Count
+      if ($treffer) { $h.Delete(); $links++ }
+    }
+  }
+  # Ersetzen in allen Textteilen: Haupttext, Kopf- und Fußzeilen, Textfelder
+  foreach ($paar in $paare) {
+    $alt = [string]$paar[0]
+    $neu = [string]$paar[1]
+    $ganzesWort = $alt -match '^\w+$'
+    foreach ($s in $geschichten) {
+      $f = $s.Duplicate.Find
+      $f.ClearFormatting()
+      $f.Replacement.ClearFormatting()
+      [void](Rufe $f 'Execute' @((Suchtext $alt), $true, $ganzesWort, $false, $false, $false,
+                                 $true, 0, $false, (Ersatztext $neu), 2))
+    }
+  }
+  # Persönliche Dateieigenschaften entfernen (Autor, zuletzt gespeichert von, Firma …)
+  foreach ($art in @(4, 8)) { try { [void](Rufe $doc 'RemoveDocumentInformation' @($art)) } catch {} }
+  [void](Rufe $doc 'SaveAs2' @($zielDocx, 16))
+  [void](Rufe $doc 'SaveAs2' @($zielPdf, 17))
+  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $true; links = $links } -Compress))
 } catch {
   [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $false; fehler = $_.Exception.Message } -Compress))
 } finally {
@@ -660,6 +743,7 @@ try {
 """
 
 LEBENSLAUF_ENDUNGEN = (".pdf", ".docx", ".doc", ".rtf", ".odt")
+LINK_UEBERSCHRIFT = "Versteckte Link-Ziele im Dokument (werden beim Speichern entfernt):"
 
 
 def word_vorhanden():
@@ -777,10 +861,93 @@ def lebenslauf_lesen(pfad, timeout=180):
     if isinstance(teile, str):
         teile = [teile]
     text = word_text_saeubern("\n\n".join(t for t in teile if t and t.strip()))
+    links = daten.get("links") or []
+    if isinstance(links, str):
+        links = [links]
+    # Link-Ziele stehen nicht im sichtbaren Text, können aber Namen enthalten
+    # (z. B. linkedin.com/in/vorname-nachname): anzeigen, damit sie geprüft werden.
+    versteckt = sorted({re.sub(r"^mailto:", "", l, flags=re.IGNORECASE) for l in links}
+                       - set(re.findall(r"\S+", text)))
+    if versteckt:
+        text += "\n\n" + LINK_UEBERSCHRIFT + "\n" + "\n".join(versteckt)
     if len(re.sub(r"\W", "", text)) < 20:
         raise RuntimeError("In der Datei wurde kein Text gefunden – vermutlich ein "
                            "eingescannter Lebenslauf (nur Bild). Das geht leider nicht.")
     return text
+
+
+def _json_zeile(ausgabe):
+    zeile = next((z for z in ausgabe.splitlines() if z.startswith("JSON ")), None)
+    if not zeile:
+        raise RuntimeError("Word hat keine Antwort geliefert.")
+    return json.loads(zeile[5:])
+
+
+def lebenslauf_speichern(original, paare, ziel_docx, timeout=300):
+    """Ersetzt die Angaben über Word im Dokument selbst und speichert DOCX und PDF.
+
+    Das Original wird nie verändert (Word arbeitet an einer Kopie). Rückgabe:
+    (Pfad DOCX, Pfad PDF, Zahl entfernter Links).
+    """
+    if not word_vorhanden():
+        raise RuntimeError("Zum Speichern wird Microsoft Word benötigt.")
+    ziel_docx = os.path.abspath(ziel_docx)
+    if not ziel_docx.lower().endswith(".docx"):
+        ziel_docx += ".docx"
+    ziel_pdf = os.path.splitext(ziel_docx)[0] + ".pdf"
+    quelle = os.path.normcase(os.path.abspath(original))
+    if quelle in (os.path.normcase(ziel_docx), os.path.normcase(ziel_pdf)):
+        raise RuntimeError("So würde der Original-Lebenslauf überschrieben. "
+                           "Bitte einen anderen Dateinamen wählen.")
+    daten_paare = base64.b64encode(json.dumps(
+        [[alt, neu] for alt, neu in paare], ensure_ascii=False).encode("utf-8")).decode("ascii")
+    ordner = tempfile.mkdtemp(prefix="dsf_")
+    kopie = os.path.join(ordner, f"{uuid.uuid4().hex}{os.path.splitext(original)[1].lower()}")
+    try:
+        shutil.copyfile(original, kopie)
+        with _pdf_hinweis_aus(kopie.endswith(".pdf")):
+            skript = (_WORD_SPEICHERN.replace("<<PFAD>>", kopie.replace("'", "''"))
+                      .replace("<<DOCX>>", ziel_docx.replace("'", "''"))
+                      .replace("<<PDF>>", ziel_pdf.replace("'", "''"))
+                      .replace("<<PAARE>>", daten_paare))
+            daten = _json_zeile(_powershell(skript, timeout))
+    finally:
+        shutil.rmtree(ordner, ignore_errors=True)
+    if not daten.get("ok"):
+        raise RuntimeError(f"Word konnte nicht speichern: {daten.get('fehler', '')}")
+    return ziel_docx, ziel_pdf, int(daten.get("links") or 0)
+
+
+def docx_inhalt(pfad):
+    """Text aller Teile einer DOCX-Datei, auch Kopf-/Fußzeilen, Link-Ziele und
+    Dateieigenschaften – ohne Word, direkt aus der ZIP-Datei."""
+    import html
+    import zipfile
+    teile = []
+    with zipfile.ZipFile(pfad) as archiv:
+        for name in archiv.namelist():
+            if not name.endswith((".xml", ".rels")):
+                continue
+            inhalt = archiv.read(name).decode("utf-8", "replace")
+            if name.endswith(".rels"):
+                teile += re.findall(r'Target="([^"]*)"', inhalt)
+            else:
+                inhalt = re.sub(r"</w:p>|<w:br/>|<w:tab/>", "\n", inhalt)
+                teile.append(html.unescape(re.sub(r"<[^>]+>", "", inhalt)))
+    return "\n".join(teile)
+
+
+def lebenslauf_gegenpruefen(ziel_docx, ziel_pdf, werte):
+    """Liest die neuen Dateien und meldet echte Angaben, die noch darin stehen.
+
+    Rückgabe: {"Word-Datei": [...], "PDF": [...]} (leere Listen = alles weg).
+    """
+    ergebnis = {"Word-Datei": reste_finden(docx_inhalt(ziel_docx), werte)}
+    try:
+        ergebnis["PDF"] = reste_finden(lebenslauf_lesen(ziel_pdf), werte)
+    except RuntimeError as fehler:
+        ergebnis["PDF"] = [f"(nicht prüfbar: {fehler})"]
+    return ergebnis
 
 
 # --------------------------------------------------------------------------
@@ -1098,11 +1265,9 @@ def lebenslauf_ersatz_setzen(text, funde):
     return funde
 
 
-def lebenslauf_ersetzen(text, funde):
-    """Ersetzt alle aktiven Funde (und ihre Kurzformen) durch ihren Ersatz.
-
-    Nur ganze Wörter, längere Angaben zuerst. Rückgabe: (Text, [(Anfang, Ende)] des Ersatzes).
-    """
+def _lebenslauf_treffer(text, funde):
+    """Alle zu ersetzenden Stellen: [(Anfang, Ende, Ersatz)] – nur ganze Wörter, längere
+    Angaben zuerst; „geboren am 14.05.1987“ wird als Ganzes zu „Jahrgang 1987“."""
     eintraege, geburt = {}, set()
     for fund in funde:
         if not fund.get("aktiv", True) or not fund.get("ersatz"):
@@ -1113,22 +1278,72 @@ def lebenslauf_ersetzen(text, funde):
         for alias in fund.get("aliase", []):
             eintraege.setdefault(alias, fund["ersatz"])
     if not eintraege:
-        return text, []
+        return []
     muster = "|".join(_als_wort(s) for s in sorted(eintraege, key=len, reverse=True))
-    teile, stellen, alt, laenge = [], [], 0, 0
+    treffer_liste, alt = [], 0
     for treffer in re.finditer(muster, text):
-        davor = text[alt:treffer.start()]
-        ersatz = eintraege[treffer.group(0)]
-        if treffer.group(0) in geburt:  # „geboren am 14.05.1987“ → „Jahrgang 1987“
-            vorsatz = GEBURT_VORSATZ.search(davor)
+        anfang = treffer.start()
+        if treffer.group(0) in geburt:
+            vorsatz = GEBURT_VORSATZ.search(text[alt:anfang])
             if vorsatz:
-                davor = davor[:vorsatz.start()]
-        teile += [davor, ersatz]
-        stellen.append((laenge + len(davor), laenge + len(davor) + len(ersatz)))
-        laenge += len(davor) + len(ersatz)
+                anfang = alt + vorsatz.start()
+        ersatz = eintraege[treffer.group(0)]
+        # Anschrift in zwei Teilen (Straße / PLZ Ort) direkt hintereinander: nur einmal Ersatz
+        if (treffer_liste and ersatz == ERSATZ_LEBENSLAUF["ADRESSE"]
+                and treffer_liste[-1][2] in (ersatz, "")
+                and not text[alt:anfang].strip(" ,;\n\t")):
+            ersatz = ""
+        treffer_liste.append((anfang, treffer.end(), ersatz))
         alt = treffer.end()
+    return treffer_liste
+
+
+def lebenslauf_ersetzen(text, funde):
+    """Ersetzt alle aktiven Funde (und ihre Kurzformen) durch ihren Ersatz.
+
+    Rückgabe: (Text, [(Anfang, Ende)] des Ersatzes im neuen Text).
+    """
+    teile, stellen, alt, laenge = [], [], 0, 0
+    for anfang, ende, ersatz in _lebenslauf_treffer(text, funde):
+        davor = text[alt:anfang]
+        if not ersatz:  # zweiter Teil einer Anschrift: samt Trennzeichen davor entfernen
+            davor = ""
+        teile += [davor, ersatz]
+        if ersatz:
+            stellen.append((laenge + len(davor), laenge + len(davor) + len(ersatz)))
+        laenge += len(davor) + len(ersatz)
+        alt = ende
     teile.append(text[alt:])
     return "".join(teile), stellen
+
+
+def lebenslauf_ersetzungen(text, funde):
+    """Liste [(alt, neu)] für Word, längste zuerst – genau die Stellen der Vorschau.
+
+    Word sucht nur innerhalb einer Zeile: Angaben über mehrere Zeilen (z. B. Straße /
+    Ort) werden zerlegt, die erste Zeile bekommt den Ersatz, die weiteren werden leer.
+    """
+    paare = {}
+    for anfang, ende, ersatz in _lebenslauf_treffer(text, funde):
+        zeilen = [z.strip() for z in text[anfang:ende].split("\n") if z.strip()]
+        for nummer, zeile in enumerate(zeilen):
+            paare.setdefault(zeile, ersatz if nummer == 0 else "")
+    return sorted(paare.items(), key=lambda paar: len(paar[0]), reverse=True)
+
+
+def lebenslauf_werte(funde):
+    """Alle echten Angaben (aktive Funde und Kurzformen) für die Gegenprüfung."""
+    werte = set()
+    for fund in funde:
+        if fund.get("aktiv", True) and fund.get("ersatz"):
+            for wert in [fund["text"], *fund.get("aliase", [])]:
+                werte.update(z.strip() for z in wert.split("\n") if len(z.strip()) >= 2)
+    return sorted(werte, key=len, reverse=True)
+
+
+def reste_finden(text, werte):
+    """Welche echten Angaben stehen noch im Text? (ganze Wörter, ohne Groß/Klein)"""
+    return [w for w in werte if re.search(_als_wort(w), text, re.IGNORECASE)]
 
 
 def lebenslauf_durchlauf(modell, text, abbruch=None, fortschritt=None):
@@ -2149,10 +2364,17 @@ def main():
     karte_lv_vorschau, lv_vorschau = textfeld(rechte3, nur_lesen=True)
     karte_lv_vorschau.grid(row=4, column=0, sticky="nsew")
     lv_vorschau.tag_configure("ersatz", background=MARKIERT)
-    lv_hinweis = beschriftung(rechte3, "Speichern als Word und PDF folgt im nächsten Schritt. "
-                                       "Bitte gegenlesen: Kleine Modelle übersehen Angaben.",
-                              leise=True)
-    lv_hinweis.grid(row=5, column=0, sticky="w", pady=(px(12), 0))
+    zeile_lv_speichern = tk.Frame(rechte3, bg=HINTERGRUND)
+    zeile_lv_speichern.grid(row=5, column=0, sticky="ew", pady=(px(12), 0))
+    knopf_lv_speichern = PillKnopf(zeile_lv_speichern, "Als Word und PDF speichern",
+                                   lambda: lv_speichern(), art="haupt")
+    knopf_lv_speichern.pack(side="left", padx=(0, px(6)))
+    knopf_lv_speichern.configure(state="disabled")
+    knopf_lv_ordner = PillKnopf(zeile_lv_speichern, "Ordner öffnen", lambda: lv_ordner_oeffnen(),
+                                klein=True)
+    LV_HINWEIS = "Vorher gegenlesen: Kleine Modelle übersehen Angaben."
+    lv_hinweis = beschriftung(zeile_lv_speichern, LV_HINWEIS, leise=True)
+    lv_hinweis.pack(side="left")
 
     # ---------- Abläufe ----------
     def modelle_aktualisieren():
@@ -2891,6 +3113,10 @@ def main():
         knopf_lv.configure(state="disabled", text="Word liest …")
         knopf_bereinigen.configure(state="disabled")
         knopf_entwurf.configure(state="disabled")
+        knopf_lv_speichern.configure(state="disabled")
+        knopf_lv_ordner.pack_forget()
+        lv_hinweis.configure(text=LV_HINWEIS, fg=LEISE)
+        zustand["lv"].update(datei=pfad, funde=[], gespeichert=None)
         lv_datei.configure(text=os.path.basename(pfad))
 
         def arbeiten():
@@ -2917,6 +3143,108 @@ def main():
         knopf_lv.configure(state="normal", text="Lebenslauf öffnen")
         knopf_bereinigen.configure(state="normal")
         knopf_entwurf.configure(state="normal")
+        knopf_lv_speichern.configure(state="normal" if zustand["lv"]["funde"] else "disabled")
+
+    # ---------- Reiter 3: speichern als Word und PDF, danach Gegenprüfung ----------
+    lv_speicher_meldungen = queue.Queue()
+
+    def lv_speichern():
+        lv = zustand["lv"]
+        if zustand["laeuft"] or not lv["text"] or not lv.get("datei"):
+            return
+        if not any(f.get("aktiv", True) for f in lv["funde"]):
+            status("Es ist keine Angabe ausgewählt – es gäbe nichts zu ersetzen.", warnung=True)
+            return
+        from tkinter import filedialog, messagebox
+        ziel = filedialog.asksaveasfilename(
+            parent=wurzel, title="Pseudonymisierten Lebenslauf speichern",
+            initialdir=os.path.dirname(lv["datei"]),
+            initialfile="Lebenslauf_Kandidat_pseudonymisiert.docx", defaultextension=".docx",
+            filetypes=[("Word-Dokument", "*.docx")])
+        if not ziel:
+            return
+        if not ziel.lower().endswith(".docx"):
+            ziel += ".docx"
+        werte = lebenslauf_werte(lv["funde"])
+        namensteile = {w for f in lv["funde"] if f["typ"] == "NAME" and f.get("aktiv", True)
+                       for w in re.findall(r"\w{3,}", f["text"])}
+        dateiname = os.path.basename(ziel).lower()
+        im_namen = [w for w in sorted(namensteile | set(werte), key=len, reverse=True)
+                    if w.lower() in dateiname]
+        if im_namen and not messagebox.askyesno(
+                "Dateiname prüfen", f"Der Dateiname enthält „{im_namen[0]}“ und verrät damit "
+                                    "die Person. Trotzdem so speichern?", parent=wurzel):
+            return
+        ziel_pdf = os.path.splitext(ziel)[0] + ".pdf"
+        if os.path.exists(ziel_pdf) and not messagebox.askyesno(
+                "PDF ersetzen?", f"„{os.path.basename(ziel_pdf)}“ gibt es schon. Ersetzen?",
+                parent=wurzel):
+            return
+        paare = lebenslauf_ersetzungen(lv["text"], lv["funde"])
+        zustand["laeuft"] = True
+        zustand["start"] = time.perf_counter()
+        zustand["lv"]["phase"] = "speichern"
+        for knopf in (knopf_lv, knopf_lv_speichern, knopf_bereinigen, knopf_entwurf):
+            knopf.configure(state="disabled")
+        knopf_lv_ordner.pack_forget()
+        lv_hinweis.configure(text=LV_HINWEIS, fg=LEISE)
+
+        def arbeiten():
+            try:
+                docx, pdf, links = lebenslauf_speichern(lv["datei"], paare, ziel)
+                lv_speicher_meldungen.put(("gespeichert", None))
+                pruefung = lebenslauf_gegenpruefen(docx, pdf, werte)
+                lv_speicher_meldungen.put(("fertig", (docx, pdf, links, pruefung)))
+            except (RuntimeError, OSError, ValueError) as fehler:
+                lv_speicher_meldungen.put(("fehler", str(fehler)))
+
+        threading.Thread(target=arbeiten, daemon=True).start()
+        lv_speicher_uhr()
+
+    def lv_speicher_uhr():
+        try:
+            art, wert = lv_speicher_meldungen.get_nowait()
+        except queue.Empty:
+            sekunden = time.perf_counter() - zustand["start"]
+            if zustand["lv"]["phase"] == "speichern":
+                status(f"Word ersetzt die Angaben und speichert … {zahl(sekunden)} s")
+            else:
+                status(f"Gegenprüfung: neue Dateien werden gelesen … {zahl(sekunden)} s")
+            schnecke_zeigen(int(sekunden * 4))
+            welle_setzen(sekunden * 3)
+            wurzel.after(250, lv_speicher_uhr)
+            return
+        if art == "gespeichert":
+            zustand["lv"]["phase"] = "pruefen"
+            wurzel.after(50, lv_speicher_uhr)
+            return
+        lv_fertig()
+        if art == "fehler":
+            status(wert, warnung=True)
+            return
+        docx, pdf, links, pruefung = wert
+        zustand["lv"]["gespeichert"] = docx
+        knopf_lv_ordner.pack(side="left", padx=(0, px(6)), before=lv_hinweis)
+        reste = {datei: liste for datei, liste in pruefung.items() if liste}
+        if reste:
+            beschreibung = "; ".join(f"{datei}: {', '.join(liste[:3])}" for datei, liste in reste.items())
+            status(f"Gespeichert, aber die Gegenprüfung findet noch: {beschreibung} – "
+                   "bitte die Dateien prüfen.", warnung=True)
+            lv_hinweis.configure(text="Achtung: Gegenprüfung nicht bestanden.", fg=WARNUNG)
+            return
+        eintraege = [(f"{os.path.splitext(os.path.basename(docx))[0]} · Word + PDF", False),
+                     ("Gegenprüfung: keine Angabe mehr enthalten", True)]
+        if links:
+            eintraege.append((f"{links} Links entfernt", False))
+        eintraege.append(("Dateieigenschaften geleert", False))
+        schildchen_zeigen(eintraege)
+        lv_hinweis.configure(text=f"Gespeichert im Ordner „{os.path.basename(os.path.dirname(docx))}“",
+                             fg=LEISE)
+
+    def lv_ordner_oeffnen():
+        datei = zustand["lv"].get("gespeichert")
+        if datei and os.path.exists(datei):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(datei)])
 
     def lv_uhr(modell):
         try:
@@ -2951,6 +3279,7 @@ def main():
         zustand["lv"]["funde"] = sorted(
             wert["funde"], key=lambda f: wert["text"].find(f["text"]) % (len(wert["text"]) + 1))
         lv_neu_berechnen()
+        knopf_lv_speichern.configure(state="normal" if zustand["lv"]["funde"] else "disabled")
         eintraege = mess_eintraege(modell, wert)
         eintraege.append((f"{len(wert['funde'])} Angaben", False))
         if wert["netz_anzahl"]:

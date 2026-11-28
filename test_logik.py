@@ -13,7 +13,8 @@ import datenschutz_filter
 from datenschutz_filter import (Abbruch, AbgebrochenFehler, abschnitte_bilden, antwort_pruefen,
                                 antwort_umwandeln, erfundene_namen,
                                 funde_pruefen, ersetzen, im_text_finden,
-                                lebenslauf_ersatz_setzen, lebenslauf_ersetzen,
+                                docx_inhalt, lebenslauf_ersatz_setzen, lebenslauf_ersetzen,
+                                lebenslauf_ersetzungen, reste_finden,
                                 lebenslauf_filtern, lebenslauf_netz, word_text_saeubern,
                                 personen_zusammenfassen, sicherheitsnetz, wert_saeubern,
                                 zuordnung_bilden, zurueckuebersetzen,
@@ -341,6 +342,44 @@ class TestLebenslauf(unittest.TestCase):
         self.assertIn("Lebenslauf – Kandidat/in", neu)
         self.assertTrue(neu.endswith("Kandidat/in"))  # Vorname allein in der Unterschrift
         self.assertTrue(all(neu[a:b] for a, b in stellen))
+
+    def test_ersetzungen_fuer_word_wie_vorschau(self):
+        paare = dict(lebenslauf_ersetzungen(self.TEXT, self.funde()))
+        self.assertEqual(paare["Geboren am 14.05.1987"], "Jahrgang 1987")
+        self.assertEqual(paare["Miriam Achterberg"], "Kandidat/in")
+        self.assertEqual(paare["Miriam"], "Kandidat/in")  # Vorname allein in der Unterschrift
+        laengen = [len(alt) for alt in paare]
+        self.assertEqual(laengen, sorted(laengen, reverse=True))  # längste zuerst
+
+    def test_anschrift_in_zwei_teilen_nur_einmal_ersetzt(self):
+        text = "Anschrift:\nMöwenstraße 8\n28195 Bremen\nStudium, Hochschule Bremen"
+        funde = [{"text": "Möwenstraße 8", "typ": "ADRESSE", "aktiv": True},
+                 {"text": "28195 Bremen", "typ": "ADRESSE", "aktiv": True}]
+        lebenslauf_ersatz_setzen(text, funde)
+        neu, _ = lebenslauf_ersetzen(text, funde)
+        self.assertEqual(neu, "Anschrift:\nAnschrift auf Anfrage\nStudium, Hochschule Bremen")
+        paare = dict(lebenslauf_ersetzungen(text, funde))
+        self.assertEqual(paare, {"Möwenstraße 8": "Anschrift auf Anfrage", "28195 Bremen": ""})
+
+    def test_mehrzeilige_angabe_wird_fuer_word_zerlegt(self):
+        text = "Lindenweg 7\n04109 Leipzig"
+        funde = [{"text": text, "typ": "ADRESSE", "aktiv": True}]
+        lebenslauf_ersatz_setzen(text, funde)
+        self.assertEqual(lebenslauf_ersetzungen(text, funde),
+                         [("04109 Leipzig", ""), ("Lindenweg 7", "Anschrift auf Anfrage")])
+
+    def test_gegenpruefung_findet_reste_auch_in_link_zielen(self):
+        import tempfile, zipfile, os
+        pfad = os.path.join(tempfile.mkdtemp(), "probe.docx")
+        with zipfile.ZipFile(pfad, "w") as archiv:
+            archiv.writestr("word/document.xml", "<w:p><w:r><w:t>Kandi</w:t></w:r><w:r><w:t>dat/in"
+                            "</w:t></w:r></w:p><w:p><w:t>Mir</w:t><w:t>iam</w:t></w:p>")
+            archiv.writestr("word/_rels/document.xml.rels",
+                            '<Relationship Target="mailto:miriam.achterberg@example.com"/>')
+        inhalt = docx_inhalt(pfad)
+        self.assertIn("Kandidat/in", inhalt)
+        self.assertEqual(reste_finden(inhalt, ["miriam.achterberg@example.com", "Miriam", "Lenz"]),
+                         ["miriam.achterberg@example.com", "Miriam"])
 
     def test_word_text_saeubern(self):
         roh = "Zelle 1\r\x07Zelle 2\r\x07\r\x07Zeile\x0bUmbruch\x0cSeite\x1eWort\xa0Ende"
