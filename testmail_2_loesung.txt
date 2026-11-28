@@ -1,0 +1,42 @@
+Lösung zu testmail_2.txt (alle Angaben frei erfunden)
+
+Diese 12 Personenangaben müssen gefunden werden:
+ 1  Name           Lukas Brandt                  (in der Grußformel nur „Lukas“: gleicher Platzhalter)
+ 2  Name           Sabine Okafor                 (später „Frau Okafor“: gleicher Platzhalter)
+ 3  Name           Peter Brandt                  (gleicher Nachname wie Lukas)
+ 4  Name           Brandt in „Herr Brandt“       (passt zu zwei Personen: eigener Platzhalter)
+ 5  Kennnummer     FW-77341
+ 6  Kennnummer     L-SB 2741                     (Kfz-Kennzeichen)
+ 7  Adresse        Lindenweg 7, 04109 Leipzig    (auf zwei Zeilen, ohne das Wort „Anschrift“)
+ 8  Bank           DE00 1234 5678 9012 3456 78   (ohne das Wort „IBAN“)
+ 9  Geburtsdatum   22.02.1991
+10  Telefon        030 23125 458
+11  E-Mail         lukas.brandt@example.org
+12  Online         @lukas_radelt und 198.51.100.23
+
+Diese Angaben sind KEINE Personendaten (Fehlalarm, wenn gemeldet):
+ - Auftrag 2026-0815
+ - 14.11.2026
+ - 189,00 €
+ - Modell „Trekking Comfort 500“
+
+Hinweise: example.org ist eine reservierte Beispiel-Domain, 198.51.100.23 eine
+Dokumentations-IP, 030 23125 4xx ein für Beispiele vorgesehener Nummernbereich.
+Die IBAN ist ausgedacht.
+
+Ergebnis beim ersten Test (28.11.2026, Surface Laptop 7): qwen3.5:2b (9 s) und
+ministral-3:3b (27 s) finden alles außer der zweizeiligen Anschrift, keine
+Fehlalarme. Die Anschrift von Hand ergänzen: „Lindenweg 7“ markieren, Art
+„Adresse“, „Hinzufügen“; dann ebenso „04109 Leipzig“.
+
+Beispiel-Antwort einer Cloud-KI zum Testen von Reiter 2. Sie enthält absichtlich
+einen erfundenen Namen und eine fremde Telefonnummer. Erwartet: Warnung
+„Achtung, nicht von Ihnen: Name Herr Krüger, Telefon 030 23125 499“, beide rot
+unterstrichen.
+
+Guten Tag [NAME_1],
+
+Ihr E-Bike ist fertig. [NAME_2] kann es ab morgen abholen. Bei Fragen ruft Sie
+unser Herr Krüger unter 030 23125 499 an.
+
+Ihre Fahrradwerkstatt
