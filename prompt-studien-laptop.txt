@@ -1,0 +1,17 @@
+Prompt für Claude Desktop auf dem Studien-Laptop
+(im Code-Tab den Ordner C:\projekt wählen und den Text unter der Linie einfügen)
+------------------------------------------------------------------------------
+
+Ich möchte die neue Fassung meiner App „Datenschutz-Filter“ von GitHub auf diesen Rechner holen. Sie liegt im privaten Repository TaschaRa/datenschutz-filter (https://github.com/TaschaRa/datenschutz-filter). Bitte arbeite in kleinen Schritten, frag mich vor jeder Installation und vor jedem Download, und tu nur, worum ich hier bitte.
+
+Was schon da ist: Python 3.14, Ollama (Cloud-Funktion abgeschaltet), die Modelle qwen3.5:2b und ministral-3:3b und die alte Fassung der App in C:\projekt\datenschutz_app. Dieser Rechner: Surface Laptop 4, Intel i5-1145G7, 8 GB Arbeitsspeicher, keine eigene Grafikkarte.
+
+1. Prüfe, ob git installiert ist. Falls nicht: Schlage mir die Installation für meinen Benutzer ohne Administratorrechte vor (winget, Git.Git) und warte auf mein OK.
+2. Klone das Repository nach C:\projekt\datenschutz-filter (neuer Ordner, Bindestrich). Den alten Ordner C:\projekt\datenschutz_app nicht verändern und nicht löschen. Wenn eine GitHub-Anmeldung im Browser nötig ist, sag mir Bescheid, dann melde ich mich selbst an.
+3. Lass die Tests laufen: python test_logik.py im neuen Ordner (25 Tests sollten durchlaufen).
+4. Prüfe, ob Ollama läuft und beide Modelle da sind (ollama list). In der neuen Fassung ist qwen3.5:2b das Standardmodell (Zeile STANDARD_MODELL oben in datenschutz_filter.py). Ändere daran nichts, außer ich sage es dir.
+5. Teste die App mit testmail_1.txt über die Funktion durchlauf aus datenschutz_filter.py, mit beiden Modellen, und vergleiche mit testmail_1_loesung.txt. Zeig mir dabei Dauer, CPU- und GPU-Auslastung und ob das Modell auf CPU oder GPU läuft.
+6. Lege im Startmenü eine Verknüpfung „Datenschutz-Filter“ an: Ziel pythonw.exe von Python 3.14, Argument der Pfad zu C:\projekt\datenschutz-filter\datenschutz_filter.py, Arbeitsordner der neue Ordner, Symbol datenschutz_filter.ico aus dem Repository. Setze an der Verknüpfung die AppUserModelID „Leerzeile.DatenschutzFilter“ (die gleiche, die die App selbst setzt), damit das Katzen-Symbol beim Anpinnen an die Taskleiste erhalten bleibt. Gibt es schon eine alte Verknüpfung oder einen angepinnten Knopf zur alten Fassung, sag mir das, statt sie zu ändern.
+7. Starte die App über die neue Verknüpfung und sag mir, was ich im Fenster ausprobieren soll. Neu in dieser Fassung: Sicherheitsnetz für E-Mail/IBAN/IP/@-Namen, geschützte Zwischenablage (nicht im Windows-Verlauf), Warnung bei geändertem Originaltext, Auswahl „Gehört zu“ für mehrere Mails in Reiter 2 und ein Knopf „Abbrechen“.
+
+Zum Schluss: Erkläre mir kurz, wie ich später neue Stände mit git pull hole.
