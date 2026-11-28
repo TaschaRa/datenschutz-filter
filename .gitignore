@@ -1,0 +1,12 @@
+# Python-Zwischenspeicher
+__pycache__/
+*.pyc
+
+# Kopierte Claude-Sitzung vom anderen Rechner (groß, enthält den Gesprächsverlauf)
+*.jsonl
+metadata.json
+local-session-state.json
+6e2c8bef-8c51-4d9d-9f47-a78d1b21c403/
+
+# Weitergabe-Paket
+*.zip

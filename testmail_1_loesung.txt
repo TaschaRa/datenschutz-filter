@@ -1,0 +1,37 @@
+Lösung zu testmail_1.txt (alle Angaben frei erfunden)
+
+Diese 10 Personenangaben müssen gefunden werden:
+ 1  Name           Jana Wiesner                  (kommt zweimal vor: gleicher Platzhalter)
+ 2  Name           Tobias Wiesner
+ 3  Kennnummer     KD-482915
+ 4  Adresse        Birkenallee 14, 10115 Berlin  (auch in zwei Teilen richtig)
+ 5  Bank           DE12 3456 7890 1234 5678 90
+ 6  Geburtsdatum   03.07.1988
+ 7  Telefon        030 23125 457
+ 8  E-Mail         jana.wiesner@example.com
+ 9  Online         @jana_schreibt
+10  Online         192.0.2.44
+
+Diese Angaben sind KEINE Personendaten (Fehlalarm, wenn gemeldet):
+ - Bestellnummer 100234
+ - Bestelldatum 20.11.2026
+ - studio.leerzeile, Notizbuch Leinen A5, 34,90 €
+
+Hinweise: example.com ist eine reservierte Beispiel-Domain, 192.0.2.44 eine
+Dokumentations-IP, 030 23125 4xx ein für Beispiele vorgesehener Nummernbereich.
+Die IBAN ist ausgedacht.
+
+Beispiel-Antwort einer Cloud-KI zum Testen von Reiter 2. Die Platzhalter werden
+in der Reihenfolge im Text vergeben: [NAME_1] = Tobias Wiesner (steht zuerst),
+[NAME_2] = Jana Wiesner (Grußformel am Ende). Bitte mit der Fundliste der App
+vergleichen:
+
+Guten Tag [NAME_2],
+
+vielen Dank für Ihre Nachricht. Wir haben Ihre neue Anschrift [ADRESSE_1] unter
+der Kundennummer [KENNNUMMER_1] hinterlegt. Die Versandkosten erstatten wir auf
+die IBAN [BANK_1]. Bei Rückfragen melden wir uns unter [TELEFON_1] oder
+[EMAIL_1]. Gern kann auch [NAME_1] das Paket annehmen.
+
+Herzliche Grüße
+Ihr Team von studio.leerzeile

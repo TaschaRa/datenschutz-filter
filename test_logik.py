@@ -1,0 +1,234 @@
+"""Tests für Ersetzen und Zurückübersetzen (ohne Modell).
+
+Start:  python test_logik.py
+"""
+
+import http.server
+import threading
+import time
+import unittest
+import urllib.error
+
+import datenschutz_filter
+from datenschutz_filter import (Abbruch, AbgebrochenFehler, antwort_umwandeln, erfundene_namen,
+                                funde_pruefen, ersetzen, im_text_finden,
+                                personen_zusammenfassen, sicherheitsnetz, wert_saeubern,
+                                zuordnung_bilden, zurueckuebersetzen,
+                                zurueckuebersetzen_stellen, zusatz_ersetzungen)
+
+TEXT = ("Hallo, ich bin Jana Wiesner, erreichbar unter jana.wiesner@example.com. "
+        "Mein Mann Tobias Wiesner holt das Paket ab.\nViele Grüße\nJana Wiesner")
+
+
+class TestFundePruefen(unittest.TestCase):
+    def test_erfundene_funde_werden_verworfen(self):
+        roh = [{"text": "Jana Wiesner", "typ": "NAME"},
+               {"text": "Max Mustermann", "typ": "NAME"}]
+        funde = funde_pruefen(TEXT, roh)
+        self.assertEqual([f["text"] for f in funde], ["Jana Wiesner"])
+
+    def test_doppelte_und_leere_funde(self):
+        roh = [{"text": "Jana Wiesner", "typ": "NAME"},
+               {"text": "Jana Wiesner", "typ": "NAME"},
+               {"text": " ", "typ": "NAME"}, "kein dict"]
+        self.assertEqual(len(funde_pruefen(TEXT, roh)), 1)
+
+    def test_unbekannte_art_wird_kennnummer(self):
+        funde = funde_pruefen(TEXT, [{"text": "Tobias Wiesner", "typ": "PERSON"}])
+        self.assertEqual(funde[0]["typ"], "KENNNUMMER")
+
+    def test_abweichende_leerzeichen(self):
+        text = "Anschrift: Birkenallee 14,\n10115 Berlin"
+        self.assertEqual(im_text_finden(text, "Birkenallee 14, 10115 Berlin"),
+                         "Birkenallee 14,\n10115 Berlin")
+
+
+class TestModellantwort(unittest.TestCase):
+    def test_felder_werden_zu_funden(self):
+        funde = antwort_umwandeln({"namen": ["Jana Wiesner"], "emails": [],
+                                   "online_kennungen": "@jana", "unsinn": ["x"]})
+        self.assertEqual(funde, [{"text": "Jana Wiesner", "typ": "NAME"},
+                                 {"text": "@jana", "typ": "ONLINE"}])
+
+    def test_kaputte_antwort(self):
+        self.assertEqual(antwort_umwandeln(["kein", "dict"]), [])
+
+    def test_vorsatz_und_punkt_werden_entfernt(self):
+        text = "Meine IBAN: DE12 3456. Ende."
+        self.assertEqual(wert_saeubern(text, "IBAN: DE12 3456."), "DE12 3456")
+        self.assertEqual(wert_saeubern(text, "DE12 3456."), "DE12 3456")
+
+
+class TestErsetzen(unittest.TestCase):
+    def setUp(self):
+        self.funde = funde_pruefen(TEXT, [
+            {"text": "Tobias Wiesner", "typ": "NAME"},
+            {"text": "Jana Wiesner", "typ": "NAME"},
+            {"text": "jana.wiesner@example.com", "typ": "EMAIL"},
+        ])
+
+    def test_platzhalter_in_reihenfolge_und_gleiche_angabe_gleicher_platzhalter(self):
+        zuordnung = zuordnung_bilden(TEXT, self.funde)
+        self.assertEqual(zuordnung["[NAME_1]"], "Jana Wiesner")
+        self.assertEqual(zuordnung["[NAME_2]"], "Tobias Wiesner")
+        sauber = ersetzen(TEXT, zuordnung)
+        self.assertEqual(sauber.count("[NAME_1]"), 2)
+        self.assertIn("[EMAIL_1]", sauber)
+        self.assertNotIn("Wiesner", sauber)
+        self.assertNotIn("example.com", sauber)
+
+    def test_abgewaehlter_fund_bleibt_stehen(self):
+        self.funde[0]["aktiv"] = False  # Tobias Wiesner
+        zuordnung = zuordnung_bilden(TEXT, self.funde)
+        sauber = ersetzen(TEXT, zuordnung)
+        self.assertIn("Tobias Wiesner", sauber)
+        self.assertNotIn("[NAME_2]", sauber)
+        self.assertEqual(self.funde[0]["platzhalter"], "")
+
+    def test_hin_und_zurueck_ergibt_original(self):
+        zuordnung = zuordnung_bilden(TEXT, self.funde)
+        zurueck, anzahl, unbekannt = zurueckuebersetzen(ersetzen(TEXT, zuordnung), zuordnung)
+        self.assertEqual(zurueck, TEXT)
+        self.assertEqual(anzahl, 4)
+        self.assertEqual(unbekannt, [])
+
+    def test_ohne_funde_bleibt_text_gleich(self):
+        self.assertEqual(ersetzen(TEXT, {}), TEXT)
+
+
+class TestZurueckuebersetzen(unittest.TestCase):
+    ZUORDNUNG = {"[NAME_1]": "Jana Wiesner", "[EMAIL_1]": "jana.wiesner@example.com"}
+
+    def test_unbekannte_platzhalter_werden_gemeldet(self):
+        text, anzahl, unbekannt = zurueckuebersetzen(
+            "Liebe [NAME_1], Ihr Mann [NAME_7] ...", self.ZUORDNUNG)
+        self.assertEqual(text, "Liebe Jana Wiesner, Ihr Mann [NAME_7] ...")
+        self.assertEqual(anzahl, 1)
+        self.assertEqual(unbekannt, ["[NAME_7]"])
+
+    def test_kleinschreibung_und_leerzeichen_der_cloud_ki(self):
+        text, anzahl, _ = zurueckuebersetzen("Mail an [ email_1 ]", self.ZUORDNUNG)
+        self.assertEqual(text, "Mail an jana.wiesner@example.com")
+        self.assertEqual(anzahl, 1)
+
+
+class TestGleichePerson(unittest.TestCase):
+    TEXT = ("Hallo, hier schreibt Jana Wiesner. Mein Mann Tobias Wiesner holt das Paket. "
+            "Bitte an Frau Wiesner liefern. Danke, Jana (jana.wiesner@example.com)")
+
+    def bereinigen(self, funde):
+        personen_zusammenfassen(self.TEXT, funde)
+        zuordnung = zuordnung_bilden(self.TEXT, funde)
+        return ersetzen(self.TEXT, zuordnung, zusatz_ersetzungen(funde)), zuordnung
+
+    def test_vorname_allein_bekommt_platzhalter_der_person(self):
+        funde = funde_pruefen(self.TEXT, [{"text": "Jana Wiesner", "typ": "NAME"},
+                                          {"text": "Tobias Wiesner", "typ": "NAME"},
+                                          {"text": "jana.wiesner@example.com", "typ": "EMAIL"}])
+        sauber, zuordnung = self.bereinigen(funde)
+        self.assertEqual(zuordnung["[NAME_1]"], "Jana Wiesner")
+        self.assertIn("Danke, [NAME_1] ([EMAIL_1])", sauber)
+        self.assertEqual(funde[0]["aliase"], ["Jana"])
+
+    def test_gemeinsamer_nachname_wird_eigener_platzhalter(self):
+        funde = funde_pruefen(self.TEXT, [{"text": "Jana Wiesner", "typ": "NAME"},
+                                          {"text": "Tobias Wiesner", "typ": "NAME"}])
+        sauber, zuordnung = self.bereinigen(funde)
+        self.assertNotIn("Wiesner", sauber.replace("jana.wiesner", ""))
+        self.assertIn("Frau [NAME_3]", sauber)
+        self.assertEqual(zuordnung["[NAME_3]"], "Wiesner")
+
+    def test_einzeln_gemeldeter_vorname_gehoert_zur_person(self):
+        funde = funde_pruefen(self.TEXT, [{"text": "Jana Wiesner", "typ": "NAME"},
+                                          {"text": "Jana", "typ": "NAME"}])
+        sauber, zuordnung = self.bereinigen(funde)
+        self.assertEqual(funde[1]["gehoert_zu"], "Jana Wiesner")
+        self.assertEqual(funde[1]["platzhalter"], "[NAME_1]")
+        self.assertNotIn("[NAME_2]", zuordnung)
+        self.assertIn("Danke, [NAME_1]", sauber)
+
+    def test_abgewaehlte_person_laesst_vorname_stehen(self):
+        funde = funde_pruefen(self.TEXT, [{"text": "Jana Wiesner", "typ": "NAME"}])
+        funde[0]["aktiv"] = False
+        sauber, _ = self.bereinigen(funde)
+        self.assertIn("Danke, Jana", sauber)
+
+    def test_erfundene_namen_im_entwurf(self):
+        self.assertEqual(erfundene_namen("Guten Tag Frau Müller, Herr [NAME_1] und Frau [NAME_2]"),
+                         ["Frau Müller"])
+        self.assertEqual(erfundene_namen("Guten Tag [NAME_1], Ihr Kundenservice"), [])
+
+    def test_zurueck_mit_stellen(self):
+        zuordnung = {"[NAME_1]": "Jana Wiesner", "[EMAIL_1]": "j@example.com"}
+        text, stellen = zurueckuebersetzen_stellen("Hallo [NAME_1], Mail an [email_1]. [NAME_9]",
+                                                   zuordnung)
+        self.assertEqual(text, "Hallo Jana Wiesner, Mail an j@example.com. [NAME_9]")
+        self.assertEqual([text[a:b] for a, b, _ in stellen], ["Jana Wiesner", "j@example.com"])
+        self.assertEqual([p for _, _, p in stellen], ["[NAME_1]", "[EMAIL_1]"])
+
+
+class TestSicherheitsnetz(unittest.TestCase):
+    TEXT = ("Mail: jana.wiesner@example.com, IBAN DE12 3456 7890 1234 5678 90, "
+            "Instagram @jana_schreibt, IP 192.0.2.44. Bestellung 100234 am 20.11.2026.")
+
+    def test_findet_feste_formate_ohne_modell(self):
+        funde = sicherheitsnetz(self.TEXT, [])
+        self.assertEqual({(f["typ"], f["text"]) for f in funde}, {
+            ("EMAIL", "jana.wiesner@example.com"), ("BANK", "DE12 3456 7890 1234 5678 90"),
+            ("ONLINE", "@jana_schreibt"), ("ONLINE", "192.0.2.44")})
+        self.assertTrue(all(f["quelle"] == "Sicherheitsnetz" for f in funde))
+
+    def test_keine_doppelten_und_kein_at_aus_der_mail(self):
+        vom_modell = [{"text": "jana.wiesner@example.com", "typ": "EMAIL", "quelle": "Modell"}]
+        funde = sicherheitsnetz(self.TEXT, vom_modell)
+        self.assertEqual(sum(f["typ"] == "EMAIL" for f in funde), 1)
+        self.assertNotIn("@example.com", [f["text"] for f in funde])
+
+    def test_teilfund_wird_erweitert(self):
+        funde = sicherheitsnetz("Instagram: @jana_x.", [{"text": "jana_x", "typ": "ONLINE"}])
+        self.assertEqual([f["text"] for f in funde], ["@jana_x"])
+
+    def test_keine_fehlalarme(self):
+        text = "Version 1.2.3.4.5, Datum 03.07.1988, Preis 34,90 €, Code AB12 CDEF GHIJ KLMN"
+        self.assertEqual(sicherheitsnetz(text, []), [])
+
+
+class TestAbbrechen(unittest.TestCase):
+    """Abbrechen trennt die Verbindung sofort (hier gegen einen langsamen Test-Server)."""
+
+    def setUp(self):
+        class Langsam(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                time.sleep(5)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Langsam)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.alte_url = datenschutz_filter.OLLAMA_URL
+        datenschutz_filter.OLLAMA_URL = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        datenschutz_filter.OLLAMA_URL = self.alte_url
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_abbrechen_beendet_anfrage_sofort(self):
+        abbruch = Abbruch()
+        threading.Timer(0.3, abbruch.abbrechen).start()
+        start = time.perf_counter()
+        with self.assertRaises(AbgebrochenFehler):
+            datenschutz_filter._anfrage("/api/chat", {"x": 1}, timeout=30, abbruch=abbruch)
+        self.assertLess(time.perf_counter() - start, 2)
+
+    def test_ollama_aus_meldet_url_fehler(self):
+        datenschutz_filter.OLLAMA_URL = "http://127.0.0.1:1"
+        with self.assertRaises(urllib.error.URLError):
+            datenschutz_filter._anfrage("/api/tags", timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,2032 @@
+"""Datenschutz-Filter: ersetzt Personendaten lokal durch Platzhalter.
+
+Die App spricht nur mit Ollama auf diesem Rechner (127.0.0.1:11434).
+Die Zuordnung Platzhalter -> echte Angabe liegt nur im Arbeitsspeicher
+und wird nirgends gespeichert.
+
+Start:  python datenschutz_filter.py
+"""
+
+import ctypes
+import http.client
+import io
+import json
+import math
+import queue
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+from ctypes import wintypes
+
+OLLAMA_URL = "http://127.0.0.1:11434"
+STANDARD_MODELL = "qwen3.5:2b"  # wird beim Start vorausgewählt, wenn es geladen ist
+
+# Verbindungen laufen direkt über http.client: Das nutzt nie einen Proxy, Anfragen
+# gehen also ausschließlich an den eigenen Rechner.
+
+# Arten von Personendaten: Schlüssel = Platzhalter-Name, Wert = Anzeige
+TYPEN = {
+    "NAME": "Name",
+    "EMAIL": "E-Mail",
+    "TELEFON": "Telefon",
+    "ADRESSE": "Adresse",
+    "GEBURTSDATUM": "Geburtsdatum",
+    "BANK": "Bankverbindung",
+    "KENNNUMMER": "Kennnummer",
+    "ONLINE": "Online-Kennung",
+}
+
+# Festes Antwortformat: je Art eine eigene Liste. So geht das kleine Modell
+# jede Art einzeln durch (im Test deutlich mehr Treffer, weniger Fehlalarme
+# als eine gemeinsame Liste).
+FELDER = {
+    "namen": ("NAME", "Vor- und Nachnamen von Personen (ohne Herr/Frau)"),
+    "emails": ("EMAIL", "E-Mail-Adressen"),
+    "telefonnummern": ("TELEFON", "Telefon-, Handy- und Faxnummern"),
+    "adressen": ("ADRESSE", "Straße mit Hausnummer, Postleitzahl mit Ort"),
+    "geburtsdaten": ("GEBURTSDATUM", "Geburtsdaten"),
+    "bankdaten": ("BANK", "IBAN, BIC, Kontonummern, Kreditkartennummern"),
+    "kennnummern": ("KENNNUMMER", "Kunden-, Vertrags-, Mitglieds-, Ausweis-, Steuer-, "
+                                  "Versicherungsnummern, Kfz-Kennzeichen"),
+    "online_kennungen": ("ONLINE", "Benutzernamen, @-Namen, IP-Adressen, "
+                                   "persönliche Webadressen"),
+}
+
+ANWEISUNG = (
+    "Finde alle Personendaten im Text. Trage jede Angabe wörtlich und ohne "
+    "Zusatzwörter in das passende Feld ein:\n"
+    + "\n".join(f"- {feld}: {beschreibung}" for feld, (_, beschreibung) in FELDER.items())
+    + "\nNicht eintragen: Firmen, Produkte, Preise, Bestellnummern, Bestell- oder "
+      "Lieferdaten. Leere Felder bleiben []. Antworte nur mit JSON."
+)
+
+SCHEMA = {
+    "type": "object",
+    "properties": {feld: {"type": "array", "items": {"type": "string"}} for feld in FELDER},
+    "required": list(FELDER),
+}
+
+
+# --------------------------------------------------------------------------
+# Logik (ohne Fenster, wird von test_logik.py geprüft)
+# --------------------------------------------------------------------------
+
+def im_text_finden(text, wert):
+    """Gibt die Angabe so zurück, wie sie im Text steht, sonst None.
+
+    Erlaubt abweichende Leerzeichen/Zeilenumbrüche und notfalls
+    abweichende Groß-/Kleinschreibung. Was nicht im Text steht, hat das
+    Modell erfunden und wird verworfen.
+    """
+    if not wert:
+        return None
+    if wert in text:
+        return wert
+    muster = r"\s+".join(re.escape(teil) for teil in wert.split())
+    if not muster:
+        return None
+    treffer = re.search(muster, text) or re.search(muster, text, re.IGNORECASE)
+    return treffer.group(0) if treffer else None
+
+
+def antwort_umwandeln(antwort):
+    """Wandelt {"namen": [...], ...} in eine Liste [{"text", "typ"}] um."""
+    funde = []
+    if not isinstance(antwort, dict):
+        return funde
+    for feld, (typ, _) in FELDER.items():
+        werte = antwort.get(feld) or []
+        if isinstance(werte, str):
+            werte = [werte]
+        for wert in werte if isinstance(werte, list) else []:
+            funde.append({"text": str(wert), "typ": typ})
+    return funde
+
+
+def wert_saeubern(text, wert):
+    """Entfernt Satzzeichen am Ende und Vorsätze wie „IBAN: “, wenn der Rest im Text steht."""
+    wert = wert.strip()
+    kandidaten = [wert, wert.rstrip(".,;:")]
+    if ": " in wert:
+        rest = wert.split(": ", 1)[1].strip()
+        kandidaten += [rest, rest.rstrip(".,;:")]
+    for kandidat in reversed(kandidaten):  # kürzeste saubere Form zuerst
+        if len(kandidat) >= 2 and im_text_finden(text, kandidat):
+            return kandidat
+    return wert
+
+
+def funde_pruefen(text, roh_funde):
+    """Prüft die Funde des Modells gegen den Text und entfernt Doppelte."""
+    ergebnis = []
+    gesehen = set()
+    for fund in roh_funde or []:
+        if not isinstance(fund, dict):
+            continue
+        wert = wert_saeubern(text, str(fund.get("text", "")))
+        typ = str(fund.get("typ", "")).strip().upper()
+        if len(wert) < 2:
+            continue
+        if typ not in TYPEN:
+            typ = "KENNNUMMER"
+        echt = im_text_finden(text, wert)
+        if not echt or echt in gesehen:
+            continue
+        gesehen.add(echt)
+        ergebnis.append({"text": echt, "typ": typ, "quelle": "Modell", "aktiv": True})
+    return ergebnis
+
+
+# Sicherheitsnetz: Angaben mit festem Format, die sich ohne Modell sicher erkennen lassen.
+_OKTETT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+SICHERHEITSNETZ = (
+    ("EMAIL", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}")),
+    ("BANK", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b")),
+    ("ONLINE", re.compile(r"(?<![\w.@])@[A-Za-z0-9_][A-Za-z0-9_.]*[A-Za-z0-9_]")),
+    ("ONLINE", re.compile(rf"(?<![\d.]){_OKTETT}(?:\.{_OKTETT}){{3}}(?!\.?\d)")),
+)
+
+
+def sicherheitsnetz(text, funde):
+    """Ergänzt Angaben mit festem Format, die das Modell übersehen hat.
+
+    Hat das Modell nur einen Teil erkannt (z. B. den @-Namen ohne @), wird der
+    Fund auf die ganze Angabe erweitert. Gibt eine neue Liste zurück.
+    """
+    funde = [dict(f) for f in funde]
+    neu = []
+    for typ, muster in SICHERHEITSNETZ:
+        for treffer in muster.finditer(text):
+            wert = treffer.group(0)
+            if typ == "BANK" and sum(z.isdigit() for z in wert) < 10:
+                continue  # sieht nur zufällig aus wie eine IBAN
+            if any(wert in f["text"] for f in funde + neu):
+                continue  # schon gefunden
+            teil = next((f for f in funde if f["typ"] == typ and f["text"] in wert), None)
+            if teil:
+                teil["text"] = wert
+                continue
+            neu.append({"text": wert, "typ": typ, "quelle": "Sicherheitsnetz", "aktiv": True})
+    return funde + neu
+
+
+def zwischenablage_geschuetzt(fenster, text):
+    """Kopiert Text so, dass Windows ihn nicht im Verlauf (Win + V) speichert und nicht
+    mit anderen Geräten synchronisiert. Löst OSError aus, wenn das nicht klappt."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+
+    def ablegen(format_nr, roh):
+        speicher = kernel32.GlobalAlloc(0x0002, len(roh))  # GMEM_MOVEABLE
+        if not speicher:
+            raise OSError("Kein Speicher für die Zwischenablage")
+        ziel = kernel32.GlobalLock(speicher)
+        ctypes.memmove(ziel, roh, len(roh))
+        kernel32.GlobalUnlock(speicher)
+        if not user32.SetClipboardData(format_nr, speicher):
+            kernel32.GlobalFree(speicher)
+            raise OSError("Zwischenablage hat die Daten nicht angenommen")
+
+    for _ in range(20):  # ein anderes Programm hält die Zwischenablage vielleicht kurz fest
+        if user32.OpenClipboard(fenster):
+            break
+        time.sleep(0.02)
+    else:
+        raise OSError("Zwischenablage ist belegt")
+    try:
+        user32.EmptyClipboard()
+        ablegen(13, (text + "\0").encode("utf-16-le"))  # CF_UNICODETEXT
+        nein = (0).to_bytes(4, "little")
+        for name in ("ExcludeClipboardContentFromMonitorProcessing",
+                     "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+            ablegen(user32.RegisterClipboardFormatW(name), nein)
+    finally:
+        user32.CloseClipboard()
+
+
+ANREDEN = {"Herr", "Frau", "Dr.", "Prof.", "Dr", "Prof"}
+
+
+def _als_wort(teil):
+    """Muster, das nur ganze Wörter trifft („Jana“, aber nicht „Janas“ oder „jana.w…“)."""
+    return r"(?<!\w)" + re.escape(teil) + r"(?!\w)"
+
+
+def personen_zusammenfassen(text, funde):
+    """Gleiche Person erkennen: Vor- oder Nachname allein bekommt den Platzhalter der Person.
+
+    - Teil gehört eindeutig zu einem vollen Namen („Jana“ → „Jana Wiesner“):
+      gleicher Platzhalter (als Zusatzschreibweise „aliase“ oder, wenn das Modell
+      den Teil schon einzeln gemeldet hat, über „gehoert_zu“).
+    - Teil passt zu mehreren Personen („Wiesner“ bei Jana und Tobias Wiesner):
+      eigener Fund, damit der Nachname trotzdem nicht stehen bleibt.
+    Ändert die Liste funde direkt und gibt sie zurück.
+    """
+    for fund in funde:
+        fund["aliase"] = []
+        if fund.get("quelle") != "von Hand":
+            fund.pop("gehoert_zu", None)
+    namen = [f for f in funde if f["typ"] == "NAME"
+             and len([w for w in f["text"].split() if w not in ANREDEN]) >= 2]
+    besitzer = {}
+    for fund in namen:
+        woerter = [w for w in fund["text"].split() if w not in ANREDEN and len(w) >= 3]
+        for teil in {woerter[0], woerter[-1]} if woerter else ():
+            besitzer.setdefault(teil, set()).add(fund["text"])
+    # Text ohne die vollen Namen: kommt der Teil dort noch allein vor?
+    rest = text
+    for name in sorted({f["text"] for f in namen}, key=len, reverse=True):
+        rest = rest.replace(name, " ")
+    vorhanden = {f["text"]: f for f in funde}
+    for teil, eigner in sorted(besitzer.items()):
+        if not re.search(_als_wort(teil), rest):
+            continue
+        if len(eigner) == 1:
+            name = next(iter(eigner))
+            if teil in vorhanden:
+                vorhanden[teil]["gehoert_zu"] = name
+            else:
+                vorhanden[name]["aliase"].append(teil)
+        elif teil not in vorhanden:
+            neu = {"text": teil, "typ": "NAME", "quelle": "Teilname", "aktiv": True,
+                   "aliase": []}
+            funde.append(neu)
+            vorhanden[teil] = neu
+    return funde
+
+
+def zuordnung_bilden(text, funde):
+    """Vergibt Platzhalter wie [NAME_1] in der Reihenfolge des Auftretens.
+
+    Nur aktive (nicht abgewählte) Funde bekommen einen Platzhalter. Funde, die
+    zu einer Person gehören („gehoert_zu“), bekommen deren Platzhalter.
+    Rückgabe: dict {Platzhalter: echte Angabe}.
+    """
+    aktive = {f["text"]: f for f in funde if f.get("aktiv", True)}
+    # Stellen der aktiven Angaben: ein Teil („Wiesner“) zählt erst dort, wo er
+    # nicht in einer längeren Angabe („Jana Wiesner“) steckt.
+    belegt = [(m.start(), m.end(), t) for t in aktive
+              for m in re.finditer(re.escape(t), text)]
+
+    def position(fund):
+        stellen = []
+        for s in [fund["text"], *fund.get("aliase", [])]:
+            for m in re.finditer(re.escape(s), text):
+                if not any(a <= m.start() and m.end() <= e and len(t) > len(s)
+                           for a, e, t in belegt):
+                    stellen.append(m.start())
+                    break
+        return min(stellen) if stellen else len(text)
+
+    def eltern(fund):
+        person = aktive.get(fund.get("gehoert_zu"))
+        return person if person is not None and person is not fund else None
+
+    zaehler = {}
+    zuordnung = {}
+    for fund in funde:
+        fund["platzhalter"] = ""
+    for fund in sorted((f for f in funde if f.get("aktiv", True)), key=position):
+        if eltern(fund):
+            continue
+        zaehler[fund["typ"]] = zaehler.get(fund["typ"], 0) + 1
+        platzhalter = f"[{fund['typ']}_{zaehler[fund['typ']]}]"
+        fund["platzhalter"] = platzhalter
+        zuordnung[platzhalter] = fund["text"]
+    for fund in funde:
+        if fund.get("aktiv", True) and eltern(fund):
+            fund["platzhalter"] = eltern(fund)["platzhalter"]
+    return zuordnung
+
+
+def zusatz_ersetzungen(funde):
+    """Weitere Schreibweisen derselben Person: {Schreibweise: Platzhalter}."""
+    zusatz = {}
+    for fund in funde:
+        if not fund.get("aktiv", True) or not fund.get("platzhalter"):
+            continue
+        for alias in fund.get("aliase", []):
+            zusatz[alias] = fund["platzhalter"]
+        if fund.get("gehoert_zu"):
+            zusatz[fund["text"]] = fund["platzhalter"]
+    return zusatz
+
+
+def ersetzen(text, zuordnung, zusatz=None):
+    """Ersetzt alle echten Angaben in einem Durchgang durch Platzhalter.
+
+    Längere Angaben gehen vor (z. B. die E-Mail vor dem Namen darin).
+    Zusätzliche Schreibweisen (zusatz) werden nur als ganze Wörter ersetzt.
+    """
+    eintraege = {original: (platzhalter, False) for platzhalter, original in zuordnung.items()}
+    for schreibweise, platzhalter in (zusatz or {}).items():
+        eintraege.setdefault(schreibweise, (platzhalter, True))
+    if not eintraege:
+        return text
+    muster = "|".join(_als_wort(s) if eintraege[s][1] else re.escape(s)
+                      for s in sorted(eintraege, key=len, reverse=True))
+    return re.sub(muster, lambda m: eintraege[m.group(0)][0], text)
+
+
+PLATZHALTER_MUSTER = re.compile(r"\[\s*([A-Za-zÄÖÜäöü]+)_(\d+)\s*\]")
+
+
+def zurueckuebersetzen_stellen(antwort, zuordnung):
+    """Wie zurueckuebersetzen, liefert dazu die Stellen der eingesetzten Angaben.
+
+    Rückgabe: (Text, [(Anfang, Ende, Platzhalter), …])
+    """
+    teile, stellen = [], []
+    alt, laenge = 0, 0
+    for treffer in PLATZHALTER_MUSTER.finditer(antwort):
+        schluessel = f"[{treffer.group(1).upper()}_{treffer.group(2)}]"
+        davor = antwort[alt:treffer.start()]
+        teile.append(davor)
+        laenge += len(davor)
+        if schluessel in zuordnung:
+            wert = zuordnung[schluessel]
+            stellen.append((laenge, laenge + len(wert), schluessel))
+        else:
+            wert = treffer.group(0)
+        teile.append(wert)
+        laenge += len(wert)
+        alt = treffer.end()
+    teile.append(antwort[alt:])
+    return "".join(teile), stellen
+
+
+def zurueckuebersetzen(antwort, zuordnung):
+    """Setzt die echten Angaben wieder ein.
+
+    Rückgabe: (Text, Anzahl ersetzt, Liste unbekannter Platzhalter)
+    """
+    ersetzt = 0
+    unbekannt = []
+
+    def einsetzen(treffer):
+        nonlocal ersetzt
+        schluessel = f"[{treffer.group(1).upper()}_{treffer.group(2)}]"
+        if schluessel in zuordnung:
+            ersetzt += 1
+            return zuordnung[schluessel]
+        if treffer.group(0) not in unbekannt:
+            unbekannt.append(treffer.group(0))
+        return treffer.group(0)
+
+    return PLATZHALTER_MUSTER.sub(einsetzen, antwort), ersetzt, unbekannt
+
+
+# --------------------------------------------------------------------------
+# Ollama (nur 127.0.0.1)
+# --------------------------------------------------------------------------
+
+class AbgebrochenFehler(Exception):
+    """Die Person hat auf „Abbrechen“ geklickt."""
+
+
+class Abbruch:
+    """Merkt sich laufende Verbindungen zu Ollama, damit „Abbrechen“ sie trennen kann.
+
+    Trennt die App die Verbindung, hört Ollama auf zu rechnen.
+    """
+
+    def __init__(self):
+        self._sperre = threading.Lock()
+        self._verbindungen = set()
+        self.abgebrochen = False
+
+    def anmelden(self, verbindung):
+        with self._sperre:
+            if self.abgebrochen:
+                raise AbgebrochenFehler()
+            self._verbindungen.add(verbindung)
+
+    def abmelden(self, verbindung):
+        with self._sperre:
+            self._verbindungen.discard(verbindung)
+
+    def abbrechen(self):
+        with self._sperre:
+            self.abgebrochen = True
+            offen = list(self._verbindungen)
+        for verbindung in offen:
+            sock = verbindung.sock
+            if not sock:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:  # Windows weckt ein wartendes Lesen erst beim Schließen auf. close()
+                # allein wartet, solange die Antwort noch liest – daher _real_close.
+                getattr(sock, "_real_close", sock.close)()
+            except OSError:
+                pass
+
+
+def _oeffnen(pfad, daten=None, timeout=10, abbruch=None):
+    """Öffnet eine Anfrage an Ollama. Rückgabe: (Verbindung, Antwort) zum Weiterlesen."""
+    ziel = urllib.parse.urlsplit(OLLAMA_URL)
+    verbindung = http.client.HTTPConnection(ziel.hostname, ziel.port or 80, timeout=timeout)
+    if abbruch:
+        abbruch.anmelden(verbindung)
+    try:
+        if daten is None:
+            verbindung.request("GET", pfad)
+        else:
+            verbindung.request("POST", pfad, body=json.dumps(daten).encode("utf-8"),
+                               headers={"Content-Type": "application/json"})
+        antwort = verbindung.getresponse()
+    except (OSError, http.client.HTTPException) as fehler:
+        _schliessen(verbindung, abbruch)
+        if abbruch and abbruch.abgebrochen:
+            raise AbgebrochenFehler() from fehler
+        raise urllib.error.URLError(fehler) from fehler
+    if antwort.status >= 400:
+        inhalt = antwort.read()
+        _schliessen(verbindung, abbruch)
+        raise urllib.error.HTTPError(OLLAMA_URL + pfad, antwort.status, antwort.reason,
+                                     antwort.headers, io.BytesIO(inhalt))
+    return verbindung, antwort
+
+
+def _schliessen(verbindung, abbruch=None):
+    verbindung.close()
+    if abbruch:
+        abbruch.abmelden(verbindung)
+
+
+def _anfrage(pfad, daten=None, timeout=10, abbruch=None):
+    verbindung, antwort = _oeffnen(pfad, daten, timeout, abbruch)
+    try:
+        inhalt = antwort.read()
+    except (OSError, http.client.HTTPException) as fehler:
+        if abbruch and abbruch.abgebrochen:
+            raise AbgebrochenFehler() from fehler
+        raise urllib.error.URLError(fehler) from fehler
+    finally:
+        _schliessen(verbindung, abbruch)
+    return json.loads(inhalt.decode("utf-8"))
+
+
+def modelle_laden():
+    """Nur lokale Modelle, Cloud-Modelle werden ausgeblendet."""
+    daten = _anfrage("/api/tags", timeout=5)
+    namen = [
+        m["name"] for m in daten.get("models", [])
+        if "cloud" not in m.get("name", "") and not m.get("remote_host")
+    ]
+    return sorted(namen)
+
+
+def personendaten_finden(modell, text, abbruch=None):
+    """Fragt das Modell nach Personendaten, Antwort im festen JSON-Format."""
+    daten = {
+        "model": modell,
+        "messages": [
+            {"role": "system", "content": ANWEISUNG},
+            {"role": "user", "content": text},
+        ],
+        "format": SCHEMA,
+        "stream": False,
+        "think": False,
+        # Temperatur 0: gleichbleibende Antworten; Obergrenze gegen Endlosantworten
+        "options": {"temperature": 0, "num_predict": 1000},
+    }
+    try:
+        antwort = _anfrage("/api/chat", daten, timeout=900, abbruch=abbruch)
+    except urllib.error.HTTPError as fehler:
+        meldung = fehler.read().decode("utf-8", "replace")
+        if "think" in meldung.lower():
+            daten.pop("think")
+            antwort = _anfrage("/api/chat", daten, timeout=900, abbruch=abbruch)
+        else:
+            raise RuntimeError(f"Ollama meldet einen Fehler: {meldung}") from fehler
+    inhalt = antwort.get("message", {}).get("content", "")
+    try:
+        return antwort_umwandeln(json.loads(inhalt))
+    except json.JSONDecodeError as fehler:
+        raise RuntimeError("Das Modell hat kein gültiges JSON geliefert. "
+                           "Bitte noch einmal versuchen.") from fehler
+
+
+def andere_modelle_entladen(modell):
+    """Bei 8 GB Arbeitsspeicher passt nur ein Modell gut hinein.
+
+    Andere geladene Modelle werden aus dem Speicher genommen (die Dateien
+    bleiben auf der Festplatte), damit Windows nicht auslagern muss.
+    """
+    try:
+        for m in _anfrage("/api/ps", timeout=5).get("models", []):
+            name = m.get("name") or m.get("model")
+            if name and name != modell:
+                _anfrage("/api/generate", {"model": name, "keep_alive": 0}, timeout=30)
+    except (OSError, ValueError):
+        pass
+
+
+def prozessor_anzeige(modell):
+    """Wie die Spalte PROCESSOR in 'ollama ps': CPU, GPU oder geteilt."""
+    try:
+        for m in _anfrage("/api/ps", timeout=5).get("models", []):
+            if m.get("name") == modell or m.get("model") == modell:
+                gesamt = m.get("size") or 0
+                vram = m.get("size_vram") or 0
+                if gesamt <= 0 or vram <= 0:
+                    return "100 % CPU"
+                if vram >= gesamt:
+                    return "100 % GPU"
+                gpu = round(vram / gesamt * 100)
+                return f"{100 - gpu} %/{gpu} % CPU/GPU"
+    except (OSError, ValueError):
+        pass
+    return "unbekannt"
+
+
+# --------------------------------------------------------------------------
+# CPU- und GPU-Auslastung messen (Windows-Leistungsindikatoren, ohne Zusatzpakete)
+# --------------------------------------------------------------------------
+
+class _Wert(ctypes.Structure):
+    _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+
+class _Eintrag(ctypes.Structure):
+    _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", _Wert)]
+
+
+class Auslastung:
+    """Liest CPU gesamt und GPU (wie im Task-Manager: stärkste Engine-Art)."""
+
+    FORMAT_DOUBLE = 0x200
+
+    def __init__(self):
+        self.pdh = ctypes.WinDLL("pdh")
+        self.abfrage = wintypes.HANDLE()
+        if self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.abfrage)) != 0:
+            raise OSError("PDH nicht verfügbar")
+        self.cpu = wintypes.HANDLE()
+        self.gpu = wintypes.HANDLE()
+        self.pdh.PdhAddEnglishCounterW(
+            self.abfrage, r"\Processor(_Total)\% Processor Time", 0, ctypes.byref(self.cpu))
+        if self.pdh.PdhAddEnglishCounterW(
+                self.abfrage, r"\GPU Engine(*)\Utilization Percentage", 0,
+                ctypes.byref(self.gpu)) != 0:
+            self.gpu = None
+        self.pdh.PdhCollectQueryData(self.abfrage)
+
+    def lesen(self):
+        self.pdh.PdhCollectQueryData(self.abfrage)
+        wert = _Wert()
+        self.pdh.PdhGetFormattedCounterValue(
+            self.cpu, self.FORMAT_DOUBLE, None, ctypes.byref(wert))
+        cpu = wert.doubleValue
+        gpu = None
+        if self.gpu:
+            groesse = wintypes.DWORD(0)
+            anzahl = wintypes.DWORD(0)
+            self.pdh.PdhGetFormattedCounterArrayW(
+                self.gpu, self.FORMAT_DOUBLE, ctypes.byref(groesse), ctypes.byref(anzahl), None)
+            if groesse.value:
+                puffer = (ctypes.c_byte * groesse.value)()
+                if self.pdh.PdhGetFormattedCounterArrayW(
+                        self.gpu, self.FORMAT_DOUBLE, ctypes.byref(groesse),
+                        ctypes.byref(anzahl), puffer) == 0:
+                    eintraege = ctypes.cast(puffer, ctypes.POINTER(_Eintrag))
+                    je_art = {}
+                    for i in range(anzahl.value):
+                        name = eintraege[i].szName or ""
+                        art = name.split("engtype_")[-1]
+                        je_art[art] = je_art.get(art, 0.0) + eintraege[i].FmtValue.doubleValue
+                    gpu = min(100.0, max(je_art.values(), default=0.0))
+            else:
+                gpu = 0.0
+        return cpu, gpu
+
+    def schliessen(self):
+        self.pdh.PdhCloseQuery(self.abfrage)
+
+
+def _messen(stopp, werte):
+    try:
+        messung = Auslastung()
+    except OSError:
+        return
+    try:
+        while not stopp.wait(0.5):
+            try:
+                werte.append(messung.lesen())
+            except OSError:
+                pass
+    finally:
+        messung.schliessen()
+
+
+def mit_messung(modell, aufgabe):
+    """Führt aufgabe() aus und misst Dauer, CPU, GPU und wo das Modell lief."""
+    andere_modelle_entladen(modell)
+    stopp = threading.Event()
+    werte = []
+    messfaden = threading.Thread(target=_messen, args=(stopp, werte), daemon=True)
+    messfaden.start()
+    start = time.perf_counter()
+    try:
+        ergebnis = aufgabe()
+    finally:
+        dauer = time.perf_counter() - start
+        stopp.set()
+        messfaden.join(2)
+    cpu = [c for c, _ in werte if c is not None]
+    gpu = [g for _, g in werte if g is not None]
+    return ergebnis, {
+        "dauer": dauer,
+        "prozessor": prozessor_anzeige(modell),
+        "cpu": (sum(cpu) / len(cpu), max(cpu)) if cpu else None,
+        "gpu": (sum(gpu) / len(gpu), max(gpu)) if gpu else None,
+    }
+
+
+def durchlauf(modell, text, abbruch=None):
+    """Ein Bereinigungs-Durchlauf mit Zeit- und Auslastungsmessung.
+
+    Nach dem Modell prüft das Sicherheitsnetz feste Formate (E-Mail, IBAN, IP, @-Namen).
+    """
+    roh, messung = mit_messung(modell, lambda: personendaten_finden(modell, text, abbruch))
+    vom_modell = funde_pruefen(text, roh)
+    funde = sicherheitsnetz(text, vom_modell)
+    return {"funde": funde, "roh_anzahl": len(roh), "modell_anzahl": len(vom_modell),
+            "netz_anzahl": len(funde) - len(vom_modell), "text": text, **messung}
+
+
+ENTWURF_ANWEISUNG = (
+    "Du bist der Kundenservice eines kleinen Online-Shops. Du bekommst die Mail einer "
+    "Kundin oder eines Kunden. Schreibe die ANTWORT DES SHOPS an diese Person: kurz, "
+    "freundlich, auf Deutsch, in der Sie-Form.\n"
+    "Regeln:\n"
+    "- Sprich die Person mit dem Platzhalter an, mit dem sie die Mail unterschrieben hat, "
+    "z. B. „Guten Tag [NAME_1],“.\n"
+    "- Platzhalter wie [NAME_1], [ADRESSE_1] oder [KENNNUMMER_1] genau so übernehmen, nie "
+    "ändern oder ausschreiben. Keine neuen Platzhalter erfinden.\n"
+    "- Keine Daten, Termine, Beträge oder Zusagen erfinden, die nicht in der Mail stehen. "
+    "Sag zu, dass sich der Shop kümmert und sich meldet.\n"
+    "- Telefonnummer und E-Mail der Kundin gehören ihr, nicht dem Shop.\n"
+    "- Unterschreibe mit „Ihr Kundenservice“.\n"
+    "- Höchstens 100 Wörter. Nur den Antworttext ausgeben, ohne Betreff."
+)
+
+
+def antwort_entwerfen(modell, text, stueck, abbruch=None):
+    """Lässt das lokale Modell eine Antwort schreiben; stueck(teil) erhält jedes neue Textstück."""
+    daten = {
+        "model": modell,
+        "messages": [
+            {"role": "system", "content": ENTWURF_ANWEISUNG},
+            {"role": "user", "content": "Mail der Kundin oder des Kunden:\n\n" + text
+                                        + "\n\nSchreibe jetzt die Antwort des Shops."},
+        ],
+        "stream": True,
+        "think": False,
+        "options": {"temperature": 0, "num_predict": 450},
+    }
+
+    try:
+        verbindung, antwort = _oeffnen("/api/chat", daten, timeout=900, abbruch=abbruch)
+    except urllib.error.HTTPError as fehler:
+        meldung = fehler.read().decode("utf-8", "replace")
+        if "think" not in meldung.lower():
+            raise RuntimeError(f"Ollama meldet einen Fehler: {meldung}") from fehler
+        daten.pop("think")
+        verbindung, antwort = _oeffnen("/api/chat", daten, timeout=900, abbruch=abbruch)
+    try:
+        for zeile in antwort:
+            if not zeile.strip():
+                continue
+            teil = json.loads(zeile.decode("utf-8"))
+            if teil.get("error"):
+                raise RuntimeError(f"Ollama meldet einen Fehler: {teil['error']}")
+            inhalt = teil.get("message", {}).get("content", "")
+            if inhalt:
+                stueck(inhalt)
+            if teil.get("done"):
+                break
+    except (OSError, http.client.HTTPException, ValueError) as fehler:
+        if abbruch and abbruch.abgebrochen:
+            raise AbgebrochenFehler() from fehler
+        raise
+    finally:
+        _schliessen(verbindung, abbruch)
+    if abbruch and abbruch.abgebrochen:
+        raise AbgebrochenFehler()
+
+
+def erfundene_namen(entwurf):
+    """Findet „Frau X“ / „Herr X“ ohne Platzhalter: dann hat das Modell einen Namen erfunden."""
+    return sorted({m.group(0) for m in
+                   re.finditer(r"\b(?:Frau|Herr|Herrn)\s+(?!\[)[A-ZÄÖÜ][\wäöüß-]+", entwurf)})
+
+
+def entwurf_durchlauf(modell, text, stueck, abbruch=None):
+    """Antwortentwurf mit Zeit- und Auslastungsmessung."""
+    _, messung = mit_messung(modell, lambda: antwort_entwerfen(modell, text, stueck, abbruch))
+    return messung
+
+
+def zahl(wert, stellen=0):
+    return f"{wert:.{stellen}f}".replace(".", ",")
+
+
+# --------------------------------------------------------------------------
+# Fenster (Gestaltung angelehnt an hilos und brand.ai: warm, ruhig, Pillen)
+# --------------------------------------------------------------------------
+
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import ttk
+
+from figuren import FIGUREN, SYMBOL
+
+KARTE = "#FFFFFF"
+TEXT = "#141414"
+MARKIERT = "#FBEFC6"      # Funde im Originaltext (wie Textmarker)
+WARNUNG = "#8A3B12"
+
+# Farbwelten: Hintergrund, leise Schrift (Kontrast > 4,5 : 1), Linien, Punkte,
+# Darüberfahren, helle Knopffläche, Zeilen in der Notiz
+FARBWELTEN = {
+    "Salbei": {"HINTERGRUND": "#DCE6DA", "LEISE": "#4B574E", "LINIE": "#C9D6C6",
+               "PUNKT": "#A9BCA6", "SCHWEBEN": "#CBD9C8", "HELL": "#F0F5EE",
+               "NOTIZ": "#DCE4DA"},
+    "Rosé": {"HINTERGRUND": "#F5DCD6", "LEISE": "#6B4A44", "LINIE": "#E6C6BF",
+             "PUNKT": "#D9A99E", "SCHWEBEN": "#EDCBC3", "HELL": "#FBF0ED",
+             "NOTIZ": "#F1DDD8"},
+    "Butter": {"HINTERGRUND": "#F6ECC9", "LEISE": "#5E5232", "LINIE": "#E6D9AC",
+               "PUNKT": "#D4C285", "SCHWEBEN": "#EDE0B4", "HELL": "#FBF6E6",
+               "NOTIZ": "#F0E7C9"},
+    "Himmel": {"HINTERGRUND": "#DCE6F2", "LEISE": "#44546A", "LINIE": "#C5D3E5",
+               "PUNKT": "#A6B9D3", "SCHWEBEN": "#CAD8EA", "HELL": "#EFF4FA",
+               "NOTIZ": "#DCE4EF"},
+}
+FARBWELT = "Salbei"
+HINTERGRUND = LEISE = LINIE = PUNKT = SCHWEBEN = HELL = NOTIZ = ""
+
+
+def farbwelt_setzen(name):
+    """Setzt die Farben der gewählten Farbwelt (gilt für alles, was danach gezeichnet wird)."""
+    global FARBWELT
+    FARBWELT = name
+    globals().update(FARBWELTEN[name])
+
+
+farbwelt_setzen("Salbei")
+
+FAKTOR = 1.0              # Bildschirm-Skalierung, wird in main() gesetzt
+
+
+def px(n):
+    return max(1, int(round(n * FAKTOR)))
+
+
+_FIGURBILDER = {}
+
+
+def figur(name, hoehe):
+    """Figur aus figuren.py als Bild in der gewünschten Höhe (Pixel)."""
+    schluessel = (name, hoehe)
+    if schluessel not in _FIGURBILDER:
+        try:
+            _FIGURBILDER[schluessel] = tk.PhotoImage(
+                data=FIGUREN[name], format=f"svg -scaletoheight {hoehe}")
+        except tk.TclError:  # ältere Tk-Version ohne SVG: dann ohne Figur
+            _FIGURBILDER[schluessel] = None
+    return _FIGURBILDER[schluessel]
+
+
+class LeerHinweis(tk.Canvas):
+    """Figur mit kurzem Text mitten in einem leeren Textfeld."""
+
+    def __init__(self, feld, figurname, text, hoehe_figur=96, rely=0.45):
+        hoehe_figur = px(hoehe_figur)
+        breite = px(340)
+        tk.Canvas.__init__(self, feld.master, bg=KARTE, highlightthickness=0, bd=0,
+                           width=breite, height=hoehe_figur + px(64), cursor="xterm")
+        self._feld, self._rely = feld, rely
+        bild = figur(figurname, hoehe_figur)
+        if bild:
+            self.create_image(breite // 2, 0, image=bild, anchor="n")
+        self._text = self.create_text(breite // 2, hoehe_figur + px(10), text=text, anchor="n",
+                                      width=breite - px(20), justify="center", fill=LEISE,
+                                      font=("Segoe UI", 10))
+        self.bind("<Button-1>", lambda _e: feld.focus_set())
+        if isinstance(feld, tk.Text):  # Textfelder melden Änderungen selbst
+            feld.bind("<<Modified>>", self._geaendert, add="+")
+        self.aktualisieren()
+
+    def _ist_leer(self):
+        if isinstance(self._feld, tk.Text):
+            return not self._feld.get("1.0", "end-1c").strip()
+        return not self._feld.get_children()  # Fundliste
+
+    def _geaendert(self, _ereignis=None):
+        self._feld.edit_modified(False)
+        self.aktualisieren()
+
+    def faerben(self):
+        self.itemconfigure(self._text, fill=LEISE)
+
+    def aktualisieren(self):
+        if self._ist_leer():
+            self.place(relx=0.5, rely=self._rely, anchor="center")
+        else:
+            self.place_forget()
+
+
+def _rgb(farbe):
+    return tuple(int(farbe[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _mischen(a, b, anteil):
+    return tuple(a[i] + (b[i] - a[i]) * anteil for i in range(3))
+
+
+def _abstand(x, y, breite, hoehe, radius, einzug):
+    """Vorzeichenbehafteter Abstand zu einem Rechteck mit runden Ecken."""
+    hx = breite / 2 - einzug
+    hy = hoehe / 2 - einzug
+    qx = abs(x - breite / 2) - (hx - radius)
+    qy = abs(y - hoehe / 2) - (hy - radius)
+    aussen = (max(qx, 0) ** 2 + max(qy, 0) ** 2) ** 0.5
+    return aussen + min(max(qx, qy), 0) - radius
+
+
+def _deckung(abstand):
+    return min(1.0, max(0.0, 0.5 - abstand))
+
+
+_BILDER = {}
+
+
+def rundbild(breite, hoehe, hintergrund, fuellung, radius, einzug=0, rand=None,
+             randbreite=0.0, ring=None, ringbreite=0.0, bereich=None):
+    """Kantengeglättete Form mit runden Ecken als Bild (tkinter kann das nicht selbst)."""
+    schluessel = (breite, hoehe, hintergrund, fuellung, radius, einzug, rand,
+                  randbreite, ring, ringbreite, bereich)
+    if schluessel in _BILDER:
+        return _BILDER[schluessel]
+    bg, fu = _rgb(hintergrund), _rgb(fuellung)
+    ra = _rgb(rand) if rand else fu
+    ri = _rgb(ring) if ring else None
+    x0, y0, x1, y1 = bereich or (0, 0, breite, hoehe)
+    zeilen = []
+    for y in range(y0, y1):
+        zeile = []
+        for x in range(x0, x1):
+            mx, my = x + 0.5, y + 0.5
+            farbe = bg
+            if ri:
+                d_ring = _abstand(mx, my, breite, hoehe, radius + einzug, 0)
+                band = _deckung(d_ring) - _deckung(d_ring + ringbreite)
+                farbe = _mischen(farbe, ri, band)
+            d = _abstand(mx, my, breite, hoehe, radius, einzug)
+            farbe = _mischen(farbe, ra, _deckung(d))
+            if rand:
+                farbe = _mischen(farbe, fu, _deckung(d + randbreite))
+            zeile.append("#%02x%02x%02x" % tuple(int(round(k)) for k in farbe))
+        zeilen.append("{" + " ".join(zeile) + "}")
+    bild = tk.PhotoImage(width=x1 - x0, height=y1 - y0)
+    bild.put(" ".join(zeilen))
+    _BILDER[schluessel] = bild
+    return bild
+
+
+def _arten():
+    """Knopf-Arten: Füllung, Rand, Schrift, Füllung beim Darüberfahren (aus der Farbwelt)."""
+    return {
+        "haupt": (TEXT, None, "#FFFFFF", "#3B3935"),
+        "neben": (KARTE, TEXT, TEXT, HELL),
+        "reiter": (None, None, LEISE, SCHWEBEN),
+        "reiter_an": (TEXT, None, "#FFFFFF", TEXT),
+    }
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(int(round(k)) for k in rgb)
+
+
+class Kaertchen:
+    """Kleines dunkles Hinweis-Kärtchen neben dem Mauszeiger."""
+
+    def __init__(self, wurzel):
+        self._wurzel = wurzel
+        self._fenster = None
+
+    inhalt = None
+
+    def zeigen(self, x, y, text):
+        self.verstecken()
+        self.inhalt = text
+        fenster = tk.Toplevel(self._wurzel)
+        fenster.overrideredirect(True)
+        fenster.attributes("-topmost", True)
+        tk.Label(fenster, text=text, bg=TEXT, fg="#FFFFFF", font=("Segoe UI", 9),
+                 padx=px(10), pady=px(5), justify="left").pack()
+        fenster.geometry(f"+{x + px(14)}+{y + px(18)}")
+        self._fenster = fenster
+
+    def verstecken(self, _ereignis=None):
+        self.inhalt = None
+        if self._fenster is not None:
+            self._fenster.destroy()
+            self._fenster = None
+
+
+class FarbPunkt(tk.Canvas):
+    """Runder Farbknopf zum Wechseln der Farbwelt."""
+
+    def __init__(self, eltern, name, befehl, kaertchen):
+        groesse = px(26)
+        tk.Canvas.__init__(self, eltern, bg=HINTERGRUND, width=groesse, height=groesse,
+                           highlightthickness=0, bd=0, takefocus=1, cursor="hand2")
+        self.name, self._befehl, self._groesse = name, befehl, groesse
+        self.aktiv = False
+        self._fokus = False
+        self.bind("<Button-1>", lambda _e: self._befehl(self.name))
+        self.bind("<Return>", lambda _e: self._befehl(self.name))
+        self.bind("<space>", lambda _e: self._befehl(self.name))
+        self.bind("<Enter>", lambda e: kaertchen.zeigen(e.x_root, e.y_root, f"Farbwelt {name}"))
+        self.bind("<Leave>", kaertchen.verstecken)
+        self.bind("<FocusIn>", lambda _e: self._fokus_setzen(True))
+        self.bind("<FocusOut>", lambda _e: self._fokus_setzen(False))
+        self.zeichnen()
+
+    def _fokus_setzen(self, wert):
+        self._fokus = wert
+        self.zeichnen()
+
+    def zeichnen(self):
+        g = self._groesse
+        farbe = FARBWELTEN[self.name]["HINTERGRUND"]
+        rand = TEXT if (self.aktiv or self._fokus) else _hex(_mischen(_rgb(farbe), _rgb(TEXT), 0.3))
+        bild = rundbild(g, g, HINTERGRUND, farbe, g / 2 - px(3), px(3), rand=rand,
+                        randbreite=(2.2 if self.aktiv else 1.2) * FAKTOR)
+        self.configure(bg=HINTERGRUND)
+        self.delete("all")
+        self.create_image(0, 0, image=bild, anchor="nw")
+
+
+class PillKnopf(tk.Canvas):
+    """Knopf mit runden Enden, bedienbar mit Maus, Tab, Enter und Leertaste."""
+
+    def __init__(self, eltern, text, befehl, art="neben", hintergrund=HINTERGRUND,
+                 klein=False):
+        tk.Canvas.__init__(self, eltern, bg=hintergrund, highlightthickness=0, bd=0,
+                           takefocus=1, cursor="hand2")
+        fett = art != "neben"
+        self._schrift = tkfont.Font(family="Segoe UI Semibold" if fett else "Segoe UI",
+                                    size=9 if klein else 10)
+        self._text, self._befehl, self._art, self._bg = text, befehl, art, hintergrund
+        self._klein = klein
+        self._zustand = "normal"
+        self._schweben = self._fokus = self._gedrueckt = False
+        self.bind("<Enter>", lambda _e: self._setzen(schweben=True))
+        self.bind("<Leave>", lambda _e: self._setzen(schweben=False, gedrueckt=False))
+        self.bind("<ButtonPress-1>", lambda _e: self._setzen(gedrueckt=True))
+        self.bind("<ButtonRelease-1>", self._loslassen)
+        self.bind("<Return>", lambda _e: self.invoke())
+        self.bind("<space>", lambda _e: self.invoke())
+        self.bind("<FocusIn>", lambda _e: self._setzen(fokus=True))
+        self.bind("<FocusOut>", lambda _e: self._setzen(fokus=False))
+        self._zeichnen()
+
+    def _setzen(self, **werte):
+        for name, wert in werte.items():
+            setattr(self, "_" + name, wert)
+        self._zeichnen()
+
+    def _loslassen(self, ereignis):
+        drinnen = 0 <= ereignis.x < self.winfo_width() and 0 <= ereignis.y < self.winfo_height()
+        war_gedrueckt = self._gedrueckt
+        self._setzen(gedrueckt=False)
+        if war_gedrueckt and drinnen:
+            self.invoke()
+
+    def invoke(self):
+        if self._zustand != "disabled" and self._befehl:
+            self._befehl()
+
+    def art_setzen(self, art):
+        self._art = art
+        self._zeichnen()
+
+    def configure(self, cnf=None, **kw):
+        neu = False
+        if "text" in kw:
+            self._text = kw.pop("text")
+            neu = True
+        if "state" in kw:
+            self._zustand = kw.pop("state")
+            tk.Canvas.configure(self, cursor="arrow" if self._zustand == "disabled" else "hand2")
+            neu = True
+        if cnf or kw:
+            tk.Canvas.configure(self, cnf, **kw)
+        if neu:
+            self._zeichnen()
+
+    config = configure
+
+    def cget(self, schluessel):
+        if schluessel == "text":
+            return self._text
+        if schluessel == "state":
+            return self._zustand
+        return tk.Canvas.cget(self, schluessel)
+
+    def _zeichnen(self):
+        einzug = px(4)  # Platz für den Fokusring
+        polster_x, polster_y = (px(14), px(5)) if self._klein else (px(20), px(8))
+        breite = self._schrift.measure(self._text) + 2 * (polster_x + einzug)
+        hoehe = self._schrift.metrics("linespace") + 2 * (polster_y + einzug)
+        fuellung, rand, schrift, schweben = _arten()[self._art]
+        fuellung = fuellung or self._bg
+        if self._zustand == "disabled":
+            grau = _hex(_mischen(_rgb(TEXT), _rgb(HINTERGRUND), 0.5))
+            fuellung, schrift = (grau, "#F4F4F2") if self._art == "haupt" else (fuellung, grau)
+        elif self._schweben or self._gedrueckt:
+            fuellung = schweben
+        bild = rundbild(breite, hoehe, self._bg, fuellung, (hoehe - 2 * einzug) / 2, einzug,
+                        rand=rand, randbreite=1.2 * FAKTOR,
+                        ring=TEXT if self._fokus else None, ringbreite=2 * FAKTOR)
+        tk.Canvas.configure(self, width=breite, height=hoehe)
+        self.delete("all")
+        self.create_image(0, 0, image=bild, anchor="nw")
+        self.create_text(breite / 2, hoehe / 2, text=self._text, fill=schrift,
+                         font=self._schrift)
+
+
+class Schildchen(tk.Canvas):
+    """Kleiner runder Wert für die Statuszeile (z. B. „100 % CPU“)."""
+
+    def __init__(self, eltern, text, dunkel=False):
+        schrift = tkfont.Font(family="Segoe UI Semibold" if dunkel else "Segoe UI", size=9)
+        breite = schrift.measure(text) + 2 * px(12)
+        hoehe = schrift.metrics("linespace") + 2 * px(5)
+        tk.Canvas.__init__(self, eltern, bg=HINTERGRUND, width=breite, height=hoehe,
+                           highlightthickness=0, bd=0)
+        self.text = text
+        bild = rundbild(breite, hoehe, HINTERGRUND, TEXT if dunkel else KARTE, hoehe / 2,
+                        rand=None if dunkel else LINIE, randbreite=FAKTOR)
+        self.create_image(0, 0, image=bild, anchor="nw")
+        self.create_text(breite / 2, hoehe / 2, text=text, font=schrift,
+                         fill="#FFFFFF" if dunkel else TEXT)
+
+
+class Karte(tk.Canvas):
+    """Weiße Fläche mit runden Ecken; Inhalte kommen in .inhalt."""
+
+    def __init__(self, eltern, radius=14, polster=10):
+        tk.Canvas.__init__(self, eltern, bg=HINTERGRUND, highlightthickness=0, bd=0,
+                           width=px(200), height=px(120))
+        self._r, self._polster = px(radius), px(polster)
+        self.inhalt = tk.Frame(self, bg=KARTE)
+        self._fenster = self.create_window(0, 0, window=self.inhalt, anchor="nw")
+        self.bind("<Configure>", self._zeichnen)
+
+    def neu_zeichnen(self):
+        self.configure(bg=HINTERGRUND)
+        if self.winfo_width() > 1:
+            self._zeichnen(None)
+
+    def _zeichnen(self, ereignis):
+        b = ereignis.width if ereignis else self.winfo_width()
+        h = ereignis.height if ereignis else self.winfo_height()
+        r = self._r
+        self.delete("karte")
+        self.create_rectangle(r, 0, b - r, h, fill=KARTE, outline="", tags="karte")
+        self.create_rectangle(0, r, b, h - r, fill=KARTE, outline="", tags="karte")
+        for x0, y0, x1, y1 in ((r, 0, b - r, 1), (r, h - 1, b - r, h),
+                               (0, r, 1, h - r), (b - 1, r, b, h - r)):
+            self.create_rectangle(x0, y0, x1, y1, fill=LINIE, outline="", tags="karte")
+        for ecke_x, ecke_y, ort_x, ort_y in ((0, 0, 0, 0), (r, 0, b - r, 0),
+                                             (0, r, 0, h - r), (r, r, b - r, h - r)):
+            bild = rundbild(2 * r, 2 * r, HINTERGRUND, KARTE, r, rand=LINIE,
+                            randbreite=FAKTOR, bereich=(ecke_x, ecke_y, ecke_x + r, ecke_y + r))
+            self.create_image(ort_x, ort_y, image=bild, anchor="nw", tags="karte")
+        self.tag_lower("karte")
+        p = self._polster
+        self.coords(self._fenster, p, p)
+        self.itemconfigure(self._fenster, width=max(1, b - 2 * p), height=max(1, h - 2 * p))
+
+
+def main():
+    global FAKTOR
+    try:  # scharfe Schrift auf hochauflösenden Bildschirmen
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    try:  # eigenes Programm in der Taskleiste (sonst zeigt Windows das Python-Symbol)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Leerzeile.DatenschutzFilter")
+    except (AttributeError, OSError):
+        pass
+
+    wurzel = tk.Tk()
+    wurzel.title("Datenschutz-Filter")
+    wurzel.configure(bg=HINTERGRUND)
+    # Fenstersymbol: Katze mit Maske, in mehreren Größen für Titel- und Taskleiste
+    try:
+        symbole = [tk.PhotoImage(data=SYMBOL, format=f"svg -scaletoheight {g}")
+                   for g in (16, 24, 32, 48, 64, 256)]
+        wurzel.iconphoto(True, *symbole)
+        wurzel._symbole = symbole  # Bilder festhalten
+    except tk.TclError:
+        pass
+    FAKTOR = max(1.0, wurzel.winfo_fpixels("1i") / 96)
+
+    breite = min(px(1280), wurzel.winfo_screenwidth() - px(60))
+    hoehe = min(px(840), wurzel.winfo_screenheight() - px(100))
+    wurzel.geometry(f"{breite}x{hoehe}+{px(30)}+{px(20)}")
+    wurzel.minsize(px(960), px(620))
+
+    SCHRIFT = ("Segoe UI", 10)
+    SCHRIFT_FETT = ("Segoe UI Semibold", 10)
+    SCHRIFT_KLEIN = ("Segoe UI", 9)
+    TITEL = tkfont.Font(family="Georgia", size=24)
+    UNTERZEILE = tkfont.Font(family="Segoe UI", size=10)
+    AUSSEN = px(32)
+
+    stil = ttk.Style()
+    stil.theme_use("clam")
+    stil.configure(".", background=HINTERGRUND, foreground=TEXT, font=SCHRIFT)
+    stil.configure("Treeview", background=KARTE, fieldbackground=KARTE, foreground=TEXT,
+                   rowheight=px(30), borderwidth=0, bordercolor=KARTE, lightcolor=KARTE,
+                   darkcolor=KARTE, font=SCHRIFT)
+    stil.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    stil.configure("Treeview.Heading", background=KARTE, foreground=LEISE, relief="flat",
+                   borderwidth=0, bordercolor=KARTE, lightcolor=KARTE, darkcolor=KARTE,
+                   font=SCHRIFT_KLEIN, padding=(px(4), px(4)))
+    stil.map("Treeview.Heading", background=[("active", KARTE)])
+    stil.map("Treeview", background=[("selected", MARKIERT)], foreground=[("selected", TEXT)])
+    stil.configure("TCombobox", fieldbackground=KARTE, background=KARTE, foreground=TEXT,
+                   arrowcolor=TEXT, bordercolor=LINIE, lightcolor=KARTE, darkcolor=KARTE,
+                   padding=(px(8), px(5)), arrowsize=px(12))
+    stil.map("TCombobox", fieldbackground=[("readonly", KARTE)],
+             selectbackground=[("readonly", KARTE)], selectforeground=[("readonly", TEXT)],
+             bordercolor=[("focus", TEXT)], background=[("active", KARTE)])
+    wurzel.option_add("*TCombobox*Listbox.background", KARTE)
+    wurzel.option_add("*TCombobox*Listbox.foreground", TEXT)
+    wurzel.option_add("*TCombobox*Listbox.selectBackground", MARKIERT)
+    wurzel.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+    wurzel.option_add("*TCombobox*Listbox.font", SCHRIFT)
+
+    # ---------- Bausteine ----------
+    def beschriftung(eltern, text, leise=False, fett=False, **kw):
+        return tk.Label(eltern, text=text, bg=HINTERGRUND, fg=LEISE if leise else TEXT,
+                        font=SCHRIFT_FETT if fett else (SCHRIFT_KLEIN if leise else SCHRIFT),
+                        anchor="w", justify="left", **kw)
+
+    def textfeld(eltern, nur_lesen=False):
+        karte = Karte(eltern)
+        feld = tk.Text(karte.inhalt, wrap="word", font=SCHRIFT, bg=KARTE, fg=TEXT,
+                       relief="flat", bd=0, highlightthickness=0, padx=px(6), pady=px(4),
+                       undo=True, insertbackground=TEXT, selectbackground=MARKIERT,
+                       selectforeground=TEXT, height=6, spacing1=px(1), spacing3=px(1))
+        feld.pack(fill="both", expand=True)
+        if nur_lesen:
+            feld.configure(state="disabled")
+        return karte, feld
+
+    def text_setzen(feld, inhalt):
+        zustand = feld.cget("state")
+        feld.configure(state="normal")
+        feld.delete("1.0", "end")
+        feld.insert("1.0", inhalt)
+        feld.configure(state=zustand)
+
+    def text_lesen(feld):
+        return feld.get("1.0", "end-1c")
+
+    # ---------- Zustand (nur im Arbeitsspeicher) ----------
+    # quelle: der Text, zu dem die Funde gehören; vorgaenge: bereinigte Mails dieser Sitzung
+    zustand = {"funde": [], "zuordnung": {}, "laeuft": False, "start": 0.0, "schilder": [],
+               "quelle": None, "veraltet": False, "vorgaenge": [], "vorgang": None,
+               "abbruch": None}
+    ergebnisse = queue.Queue()
+    kaertchen = Kaertchen(wurzel)
+
+    # ---------- Kopf: Zeichen, Titel, Punktmuster, Modellwahl ----------
+    kopf = tk.Canvas(wurzel, bg=HINTERGRUND, height=px(124), highlightthickness=0, bd=0)
+    kopf.pack(fill="x")
+
+    modellblock = tk.Frame(kopf, bg=HINTERGRUND)
+    beschriftung(modellblock, "Modell", fett=True).pack(side="left", padx=(0, px(10)))
+    modell_wahl = tk.StringVar()
+    modell_box = ttk.Combobox(modellblock, textvariable=modell_wahl, state="readonly",
+                              width=18, font=SCHRIFT)
+    modell_box.pack(side="left")
+    block_fenster = kopf.create_window(0, 0, window=modellblock, anchor="e")
+
+    untertitel = ("Personendaten lokal durch Platzhalter ersetzen, "
+                  "bevor ein Text in die Cloud geht.")
+
+    def kopf_zeichnen(_ereignis=None):
+        b = kopf.winfo_width()
+        h = int(kopf.cget("height"))
+        mitte = h // 2 + px(4)
+        kopf.delete("deko")
+        kopf.create_image(AUSSEN, mitte, image=rundbild(px(46), px(46), HINTERGRUND, TEXT, px(13)),
+                          anchor="w", tags="deko")
+        kopf.create_text(AUSSEN + px(23), mitte - px(1), text="[ ]", fill="#FFFFFF",
+                         font=("Consolas", 13, "bold"), tags="deko")
+        tx = AUSSEN + px(46) + px(18)
+        kopf.create_text(tx, mitte - px(14), text="Datenschutz-Filter", font=TITEL,
+                         fill=TEXT, anchor="w", tags="deko")
+        kopf.create_text(tx, mitte + px(20), text=untertitel, font=UNTERZEILE, fill=LEISE,
+                         anchor="w", tags="deko")
+        kopf.coords(block_fenster, b - AUSSEN, mitte)
+        # Punktmuster zwischen Titel und Modellwahl: Punkte unterschiedlich groß wie
+        # eine ruhige Welle, weich ein- und ausgeblendet. Beim Rechnen wogt die Welle.
+        links = tx + max(TITEL.measure("Datenschutz-Filter"), UNTERZEILE.measure(untertitel)) + px(48)
+        rechts = b - AUSSEN - modellblock.winfo_reqwidth() - px(36)
+        abstand = px(13)
+        punkte.clear()
+        if rechts - links > px(80):
+            hg, pk = _rgb(HINTERGRUND), _rgb(PUNKT)
+            for zeile, y in enumerate(range(px(14), h - px(6), abstand)):
+                versatz = abstand // 2 if zeile % 2 else 0
+                for x in range(links + versatz, rechts, abstand):
+                    anteil = max(0.0, min(1.0, (x - links) / px(140), (rechts - x) / px(70)))
+                    farbe = "#%02x%02x%02x" % tuple(int(k) for k in _mischen(hg, pk, anteil))
+                    punkt = kopf.create_oval(x, y, x, y, fill=farbe, outline="", tags="deko")
+                    punkte.append((punkt, x, y, anteil))
+            welle_setzen(welle["phase"])
+            # Kleine Notiz mitten im Muster: Text, in dem Angaben geschwärzt sind
+            kb, kh = px(214), px(76)
+            if rechts - links > kb + px(80):
+                kx = int(links + (rechts - links) / 2 - kb / 2)
+                ky = mitte - kh // 2
+                kopf.create_image(kx, ky, image=rundbild(kb, kh, HINTERGRUND, KARTE, px(12),
+                                                         rand=LINIE, randbreite=FAKTOR),
+                                  anchor="nw", tags="deko")
+                zeilen = (((40, False), (58, True), (34, False)),
+                          ((26, False), (44, False), (70, True)),
+                          ((36, True), (52, False), (28, False)))
+                for i, teile in enumerate(zeilen):
+                    sx, sy = kx + px(16), ky + px(16) + i * px(16)
+                    for laenge, geschwaerzt in teile:
+                        lb = px(laenge)
+                        kopf.create_image(sx, sy, anchor="nw", tags="deko", image=rundbild(
+                            lb, px(8), KARTE, TEXT if geschwaerzt else NOTIZ, px(4)))
+                        sx += lb + px(6)
+        kopf.tag_lower("deko")
+
+    punkte = []
+    welle = {"phase": 0.0}
+
+    def welle_setzen(phase):
+        """Punktgröße folgt einer weichen Welle; phase verschiebt sie."""
+        welle["phase"] = phase
+        rmax = 2.3 * FAKTOR
+        for punkt, x, y, anteil in punkte:
+            staerke = 0.5 + 0.5 * math.sin(x / (38 * FAKTOR) + y / (26 * FAKTOR) - phase)
+            r = rmax * (0.35 + 0.65 * staerke) * (0.4 + 0.6 * anteil)
+            kopf.coords(punkt, x - r, y - r, x + r, y + r)
+
+    kopf.bind("<Configure>", kopf_zeichnen)
+
+    # ---------- Reiter als Pillen-Umschalter ----------
+    reiterzeile = tk.Frame(wurzel, bg=HINTERGRUND, padx=AUSSEN - px(4))
+    reiterzeile.pack(fill="x", pady=(px(2), px(6)))
+
+    # ---------- Statuszeile mit Schildchen ----------
+    fuss = tk.Frame(wurzel, bg=HINTERGRUND, padx=AUSSEN, pady=px(12))
+    fuss.pack(side="bottom", fill="x")
+    schild_rahmen = tk.Frame(fuss, bg=HINTERGRUND)
+    schild_rahmen.pack(side="left", fill="x", expand=True)
+    # Die Schnecke kriecht, solange das Modell rechnet (langsam wie die CPU)
+    schnecke_hoehe = px(48)
+    schnecke = tk.Canvas(schild_rahmen, bg=HINTERGRUND, highlightthickness=0, bd=0,
+                         width=int(schnecke_hoehe * 1.2) + px(8), height=schnecke_hoehe)
+    schnecke_bild = figur("schnecke", schnecke_hoehe)
+    if schnecke_bild:
+        schnecke.create_image(px(4), schnecke_hoehe, image=schnecke_bild, anchor="sw",
+                              tags="schnecke")
+    status_text = tk.Label(schild_rahmen, text="Bereit.", bg=HINTERGRUND, fg=LEISE,
+                           font=SCHRIFT_KLEIN, anchor="w")
+    status_text.pack(side="left")
+
+    def schnecke_zeigen(schritt):
+        if not schnecke_bild:
+            return
+        if not schnecke.winfo_ismapped():
+            schnecke.pack(side="left", padx=(0, px(6)), before=status_text)
+        versatz = (0, px(1), px(2), px(1))[schritt % 4]
+        schnecke.coords("schnecke", px(4) + versatz, schnecke_hoehe - (schritt % 2))
+
+    def schnecke_verstecken():
+        schnecke.pack_forget()
+    schildchen = []
+    tk.Label(fuss, text="Nur lokal · 127.0.0.1:11434 · nichts wird gespeichert",
+             bg=HINTERGRUND, fg=LEISE, font=SCHRIFT_KLEIN).pack(side="right")
+
+    def status(text, warnung=False):
+        zustand["schilder"] = []
+        for s in schildchen:
+            s.destroy()
+        schildchen.clear()
+        status_text.configure(text=text, fg=WARNUNG if warnung else LEISE)
+        status_text.pack(side="left")
+
+    def schildchen_zeigen(eintraege):
+        zustand["schilder"] = eintraege
+        status_text.pack_forget()
+        for s in schildchen:
+            s.destroy()
+        schildchen.clear()
+        for text, dunkel in eintraege:
+            s = Schildchen(schild_rahmen, text, dunkel)
+            s.pack(side="left", padx=(0, px(6)))
+            schildchen.append(s)
+
+    # ---------- Seiten ----------
+    flaeche = tk.Frame(wurzel, bg=HINTERGRUND, padx=AUSSEN)
+    flaeche.pack(fill="both", expand=True)
+    seite1 = tk.Frame(flaeche, bg=HINTERGRUND)
+    seite2 = tk.Frame(flaeche, bg=HINTERGRUND)
+
+    reiterknoepfe = []
+
+    def reiter_wechseln(nummer):
+        for i, (seite, knopf) in enumerate(zip((seite1, seite2), reiterknoepfe)):
+            if i == nummer:
+                seite.pack(fill="both", expand=True, pady=(px(6), 0))
+                knopf.art_setzen("reiter_an")
+            else:
+                seite.pack_forget()
+                knopf.art_setzen("reiter")
+
+    for nummer, titel in enumerate(("1  Bereinigen", "2  Zurückübersetzen")):
+        k = PillKnopf(reiterzeile, titel, lambda n=nummer: reiter_wechseln(n), art="reiter")
+        k.pack(side="left", padx=(0, px(2)))
+        reiterknoepfe.append(k)
+
+    # Farbwelten: vier runde Farbknöpfe rechts neben den Reitern
+    farbpunkte = []
+    for name in reversed(list(FARBWELTEN)):
+        punkt = FarbPunkt(reiterzeile, name, lambda n: farbwelt_wechseln(n), kaertchen)
+        punkt.aktiv = name == FARBWELT
+        punkt.zeichnen()
+        punkt.pack(side="right", padx=(px(4), 0))
+        farbpunkte.append(punkt)
+    beschriftung(reiterzeile, "Farbwelt", leise=True).pack(side="right", padx=(0, px(6)))
+
+    # ===== Seite 1: Bereinigen =====
+    seite1.columnconfigure(0, weight=1, uniform="spalte")
+    seite1.columnconfigure(1, weight=1, uniform="spalte")
+    seite1.rowconfigure(1, weight=1)
+
+    beschriftung(seite1, "Originaltext", fett=True).grid(row=0, column=0, sticky="w",
+                                                         pady=(0, px(6)))
+    karte_original, original = textfeld(seite1)
+    karte_original.grid(row=1, column=0, sticky="nsew", padx=(0, px(18)))
+    original.tag_configure("fund", background=MARKIERT)
+
+    zeile_links = tk.Frame(seite1, bg=HINTERGRUND)
+    zeile_links.grid(row=2, column=0, sticky="ew", pady=(px(12), 0), padx=(0, px(18)))
+    knopf_bereinigen = PillKnopf(zeile_links, "Bereinigen",
+                                 lambda: abbrechen() if zustand["laeuft"] else bereinigen(),
+                                 art="haupt")
+    knopf_bereinigen.pack(side="left", padx=(0, px(6)))
+    beschriftung(zeile_links, "Strg + Enter  ·  Funde sind im Text hinterlegt",
+                 leise=True).pack(side="left")
+
+    rechte_spalte = tk.Frame(seite1, bg=HINTERGRUND)
+    rechte_spalte.grid(row=0, column=1, rowspan=3, sticky="nsew")
+    rechte_spalte.columnconfigure(0, weight=1)
+    rechte_spalte.rowconfigure(1, weight=1)
+    rechte_spalte.rowconfigure(4, weight=1)
+
+    kopf_funde = tk.Frame(rechte_spalte, bg=HINTERGRUND)
+    kopf_funde.grid(row=0, column=0, sticky="ew", pady=(0, px(6)))
+    beschriftung(kopf_funde, "Funde", fett=True).pack(side="left")
+    funde_info = beschriftung(kopf_funde, "  Klick auf ☑ wählt einen Fund ab", leise=True)
+    funde_info.pack(side="left")
+
+    karte_liste = Karte(rechte_spalte, polster=8)
+    karte_liste.grid(row=1, column=0, sticky="nsew")
+    liste = ttk.Treeview(karte_liste.inhalt, columns=("an", "art", "angabe", "platzhalter"),
+                         show="headings", selectmode="browse", height=5)
+    for spalte, titel, b, dehnen in (("an", "", 36, False), ("art", "ART", 120, False),
+                                     ("angabe", "ANGABE", 220, True),
+                                     ("platzhalter", "PLATZHALTER", 150, False)):
+        liste.heading(spalte, text=titel, anchor="w")
+        liste.column(spalte, width=px(b), stretch=dehnen, anchor="w")
+    liste.pack(fill="both", expand=True)
+
+    zeile_hand = tk.Frame(rechte_spalte, bg=HINTERGRUND)
+    zeile_hand.grid(row=2, column=0, sticky="ew", pady=(px(8), 0))
+    beschriftung(zeile_hand, "Fehlt etwas? Im Originaltext markieren, Art wählen:",
+                 leise=True).pack(side="left")
+    art_wahl = tk.StringVar(value=TYPEN["NAME"])
+    ttk.Combobox(zeile_hand, textvariable=art_wahl, state="readonly", width=14,
+                 values=list(TYPEN.values()), font=SCHRIFT).pack(side="left", padx=px(6))
+    PillKnopf(zeile_hand, "Hinzufügen", lambda: von_hand_hinzufuegen(),
+              klein=True).pack(side="left")
+
+    beschriftung(rechte_spalte, "Bereinigter Text", fett=True).grid(
+        row=3, column=0, sticky="w", pady=(px(14), px(6)))
+    karte_sauber, sauber = textfeld(rechte_spalte, nur_lesen=True)
+    karte_sauber.grid(row=4, column=0, sticky="nsew")
+
+    zeile_kopieren = tk.Frame(rechte_spalte, bg=HINTERGRUND)
+    zeile_kopieren.grid(row=5, column=0, sticky="ew", pady=(px(12), 0))
+    knopf_kopieren_sauber = PillKnopf(zeile_kopieren, "Kopieren",
+                                      lambda: kopieren(text_lesen(sauber)))
+    knopf_kopieren_sauber.pack(side="left", padx=(0, px(6)))
+    HINWEIS_SAUBER = "Vor dem Senden selbst lesen: Kleine Modelle übersehen Angaben."
+    hinweis_sauber = beschriftung(zeile_kopieren, HINWEIS_SAUBER, leise=True)
+    hinweis_sauber.pack(side="left")
+
+    # ===== Seite 2: Zurückübersetzen =====
+    seite2.columnconfigure(0, weight=1, uniform="spalte")
+    seite2.columnconfigure(1, weight=1, uniform="spalte")
+    seite2.rowconfigure(2, weight=1)
+
+    # Zu welcher bereinigten Mail gehört die Antwort? (nur bis zum Schließen der App)
+    zeile_vorgang = tk.Frame(seite2, bg=HINTERGRUND)
+    zeile_vorgang.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(12)))
+    beschriftung(zeile_vorgang, "Gehört zu", fett=True).pack(side="left", padx=(0, px(10)))
+    vorgang_wahl = tk.StringVar(value="Noch keine Mail bereinigt")
+    vorgang_box = ttk.Combobox(zeile_vorgang, textvariable=vorgang_wahl, state="readonly",
+                               width=64, font=SCHRIFT)
+    vorgang_box.pack(side="left")
+    beschriftung(zeile_vorgang, "  Die App merkt sich die Mails nur, bis Sie sie schließen.",
+                 leise=True).pack(side="left")
+
+    beschriftung(seite2, "Antwort der Cloud-KI (mit Platzhaltern)", fett=True).grid(
+        row=1, column=0, sticky="w", pady=(0, px(6)))
+    karte_antwort, antwort = textfeld(seite2)
+    karte_antwort.grid(row=2, column=0, sticky="nsew", padx=(0, px(18)))
+    beschriftung(seite2, "Mit echten Angaben", fett=True).grid(
+        row=1, column=1, sticky="w", pady=(0, px(6)))
+    karte_echt, echt = textfeld(seite2, nur_lesen=True)
+    karte_echt.grid(row=2, column=1, sticky="nsew")
+
+    zeile2_links = tk.Frame(seite2, bg=HINTERGRUND)
+    zeile2_links.grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
+    PillKnopf(zeile2_links, "Echte Angaben einsetzen", lambda: einsetzen(),
+              art="haupt").pack(side="left", padx=(0, px(6)))
+    knopf_entwurf = PillKnopf(zeile2_links, "Antwort lokal entwerfen",
+                              lambda: abbrechen() if zustand["laeuft"] else entwerfen())
+    knopf_entwurf.pack(side="left")
+
+    # Platzhalter im bereinigten Text und eingesetzte Angaben hervorheben
+    sauber.tag_configure("ph", background=HINTERGRUND)
+    echt.tag_configure("ein", background=MARKIERT)
+
+    def kaertchen_fuer(feld, tag, beschreiben):
+        """Zeigt beim Darüberfahren ein Kärtchen mit der Bedeutung der Stelle."""
+        def bewegen(ereignis):
+            stelle = feld.index(f"@{ereignis.x},{ereignis.y}")
+            bereich = feld.tag_prevrange(tag, f"{stelle}+1c")
+            if not bereich or not feld.compare(stelle, "<", bereich[1]):
+                kaertchen.verstecken()
+                return
+            text = beschreiben(feld.get(*bereich))
+            if text and kaertchen.inhalt != text:
+                kaertchen.zeigen(ereignis.x_root, ereignis.y_root, text)
+        feld.tag_bind(tag, "<Enter>", bewegen)
+        feld.tag_bind(tag, "<Motion>", bewegen)
+        feld.tag_bind(tag, "<Leave>", kaertchen.verstecken)
+
+    def platzhalter_erklaeren(wort):
+        schluessel = wort.strip().upper().replace(" ", "")
+        original = zustand["zuordnung"].get(schluessel)
+        return f"{schluessel}  =  {original}" if original else None
+
+    def eingesetzt_erklaeren(wort):
+        for platzhalter, original in gewaehlte_zuordnung().items():
+            if original == wort:
+                return f"eingesetzt für {platzhalter}"
+        return None
+
+    kaertchen_fuer(sauber, "ph", platzhalter_erklaeren)
+    kaertchen_fuer(echt, "ein", eingesetzt_erklaeren)
+    zeile2_rechts = tk.Frame(seite2, bg=HINTERGRUND)
+    zeile2_rechts.grid(row=3, column=1, sticky="ew", pady=(px(12), 0))
+    PillKnopf(zeile2_rechts, "Kopieren", lambda: kopieren(text_lesen(echt))).pack(side="left")
+    hinweis2 = beschriftung(zeile2_rechts, "", leise=True)
+    hinweis2.pack(side="left", padx=px(10))
+
+    # ---------- Abläufe ----------
+    def modelle_aktualisieren():
+        try:
+            namen = modelle_laden()
+        except OSError:
+            modell_box.configure(values=[])
+            modell_wahl.set("")
+            status("Ollama antwortet nicht. Bitte die Ollama-App starten und "
+                   "auf ↻ klicken.", warnung=True)
+            return
+        modell_box.configure(values=namen)
+        if modell_wahl.get() not in namen:
+            modell_wahl.set(STANDARD_MODELL if STANDARD_MODELL in namen
+                            else (namen[0] if namen else ""))
+        if not namen:
+            status("Keine lokalen Modelle gefunden. Bitte zuerst ein Modell laden.",
+                   warnung=True)
+
+    PillKnopf(modellblock, "↻", modelle_aktualisieren, klein=True).pack(
+        side="left", padx=(px(6), 0))
+
+    def kopieren(inhalt):
+        if not inhalt.strip():
+            status("Es gibt noch nichts zu kopieren.", warnung=True)
+            return
+        try:
+            zwischenablage_geschuetzt(wurzel.winfo_id(), inhalt)
+            status("In die Zwischenablage kopiert (nicht im Windows-Verlauf).")
+        except (OSError, AttributeError):
+            wurzel.clipboard_clear()
+            wurzel.clipboard_append(inhalt)
+            status("Kopiert, aber ohne Schutz: Windows kann es im Verlauf (Win + V) "
+                   "speichern.", warnung=True)
+
+    def auswahl_kopieren(feld, ausschneiden=False):
+        """Strg + C / Strg + X in den Textfeldern: ebenfalls geschützt kopieren."""
+        try:
+            erster, letzter = feld.index("sel.first"), feld.index("sel.last")
+        except tk.TclError:
+            return "break"
+        if feld is sauber and zustand["veraltet"]:
+            status("Der bereinigte Text ist veraltet. Bitte zuerst neu bereinigen.",
+                   warnung=True)
+            return "break"
+        kopieren(feld.get(erster, letzter))
+        if ausschneiden and feld.cget("state") == "normal":
+            feld.delete(erster, letzter)
+        return "break"
+
+    for feld in (original, sauber, antwort, echt):
+        feld.bind("<<Copy>>", lambda _e, f=feld: auswahl_kopieren(f))
+        feld.bind("<<Cut>>", lambda _e, f=feld: auswahl_kopieren(f, ausschneiden=True))
+
+    # ---------- Veralteter bereinigter Text (Originaltext nach dem Bereinigen geändert) ----------
+    def veraltet_pruefen(_ereignis=None):
+        neu = zustand["quelle"] is not None and text_lesen(original) != zustand["quelle"]
+        if neu == zustand["veraltet"]:
+            return
+        zustand["veraltet"] = neu
+        sauber.configure(fg=LEISE if neu else TEXT)
+        knopf_kopieren_sauber.configure(state="disabled" if neu else "normal")
+        if neu:
+            hinweis_sauber.configure(text="Originaltext geändert – bitte neu bereinigen.",
+                                     fg=WARNUNG)
+            original.tag_remove("fund", "1.0", "end")
+        else:
+            hinweis_sauber.configure(text=HINWEIS_SAUBER, fg=LEISE)
+            markieren()
+
+    original.bind("<<Modified>>", veraltet_pruefen, add="+")
+
+    def veraltet_melden():
+        """True (mit Hinweis), wenn erst neu bereinigt werden muss."""
+        if zustand["veraltet"]:
+            status("Der Originaltext wurde nach dem Bereinigen geändert. "
+                   "Bitte zuerst neu bereinigen.", warnung=True)
+            return True
+        return False
+
+    # ---------- Vorgänge: bereinigte Mails dieser Sitzung ----------
+    def vorgaenge_anzeigen(auswaehlen=None):
+        """Liste in Reiter 2 auffüllen, neueste zuerst."""
+        neueste = list(reversed(zustand["vorgaenge"]))
+        vorgang_box.configure(values=[v["titel"] for v in neueste])
+        if auswaehlen in neueste:
+            vorgang_box.current(neueste.index(auswaehlen))
+        elif vorgang_box.current() < 0 and neueste:
+            vorgang_box.current(0)
+
+    def gewaehlter_vorgang():
+        neueste = list(reversed(zustand["vorgaenge"]))
+        nummer = vorgang_box.current()
+        return neueste[nummer] if 0 <= nummer < len(neueste) else zustand["vorgang"]
+
+    def gewaehlte_zuordnung():
+        vorgang = gewaehlter_vorgang()
+        return vorgang["zuordnung"] if vorgang else {}
+
+    def vorgang_beginnen(text):
+        """Neue Mail → neuer Vorgang; dieselbe Mail noch einmal → bisheriger Vorgang."""
+        vorgang = zustand["vorgang"]
+        if vorgang is None or vorgang["quelle"] != text:
+            nummer = zustand["vorgaenge"][-1]["nr"] + 1 if zustand["vorgaenge"] else 1
+            vorgang = {"nr": nummer, "zeit": time.strftime("%H:%M"), "quelle": text,
+                       "zuordnung": {}, "titel": ""}
+            zustand["vorgaenge"].append(vorgang)
+            del zustand["vorgaenge"][:-10]  # höchstens die letzten 10
+            zustand["vorgang"] = vorgang
+        return vorgang
+
+    def vorgang_aktualisieren(bereinigt):
+        vorgang = zustand["vorgang"]
+        if vorgang is None:
+            return
+        vorgang["zuordnung"] = dict(zustand["zuordnung"])
+        # Titel aus dem bereinigten Text: enthält also nur Platzhalter, keine echten Angaben
+        erste = next((z.strip() for z in bereinigt.splitlines() if z.strip()), "")
+        if len(erste) > 60:
+            erste = erste[:57] + " …"
+        vorgang["titel"] = (f"Mail {vorgang['nr']} · {vorgang['zeit']} · {erste} · "
+                            f"{len(vorgang['zuordnung'])} Platzhalter")
+        vorgaenge_anzeigen()
+
+    def vorgang_gewechselt(_ereignis=None):
+        vorgang_box.selection_clear()
+        if text_lesen(antwort).strip():
+            einsetzen()
+
+    vorgang_box.bind("<<ComboboxSelected>>", vorgang_gewechselt)
+
+    # ---------- Abbrechen ----------
+    def abbrechen():
+        if zustand["laeuft"] and zustand["abbruch"]:
+            zustand["abbruch"].abbrechen()
+            status("Wird abgebrochen …")
+
+    def markieren():
+        original.tag_remove("fund", "1.0", "end")
+        if zustand["veraltet"]:
+            return
+        inhalt = text_lesen(original)
+        for fund in zustand["funde"]:
+            if not fund.get("aktiv", True):
+                continue
+            muster = [re.escape(fund["text"])] + [_als_wort(a) for a in fund.get("aliase", [])]
+            for treffer in re.finditer("|".join(muster), inhalt):
+                original.tag_add("fund", f"1.0+{treffer.start()}c", f"1.0+{treffer.end()}c")
+
+    def neu_berechnen():
+        """Platzhalter, Liste, Markierung und bereinigten Text aktualisieren.
+
+        Grundlage ist immer der Text, zu dem die Funde gehören – nie ein später
+        geänderter Originaltext (sonst stünden dessen echte Angaben im Ergebnis).
+        """
+        inhalt = zustand["quelle"] if zustand["quelle"] is not None else text_lesen(original)
+        personen_zusammenfassen(inhalt, zustand["funde"])
+        zustand["zuordnung"] = zuordnung_bilden(inhalt, zustand["funde"])
+        liste.delete(*liste.get_children())
+        for nummer, fund in enumerate(zustand["funde"]):
+            aktiv = fund.get("aktiv", True)
+            angabe = fund["text"].replace("\n", " ")
+            if fund.get("aliase"):
+                angabe += "   (auch: " + ", ".join(fund["aliase"]) + ")"
+            if fund.get("gehoert_zu"):
+                angabe += f"   (gehört zu {fund['gehoert_zu']})"
+            elif fund.get("quelle") == "Teilname":
+                angabe += "   (Teil mehrerer Namen)"
+            if fund.get("quelle") == "von Hand":
+                angabe += "   (von Hand)"
+            elif fund.get("quelle") == "Sicherheitsnetz":
+                angabe += "   (Sicherheitsnetz)"
+            liste.insert("", "end", iid=str(nummer), values=(
+                "☑" if aktiv else "☐", TYPEN[fund["typ"]], angabe,
+                fund["platzhalter"] or "–"))
+        funde_hinweis.aktualisieren()
+        bereinigt = ersetzen(inhalt, zustand["zuordnung"], zusatz_ersetzungen(zustand["funde"]))
+        text_setzen(sauber, bereinigt)
+        for treffer in PLATZHALTER_MUSTER.finditer(bereinigt):
+            sauber.tag_add("ph", f"1.0+{treffer.start()}c", f"1.0+{treffer.end()}c")
+        markieren()
+        vorgang_aktualisieren(bereinigt)
+        aktiv = sum(1 for f in zustand["funde"] if f.get("aktiv", True))
+        funde_info.configure(text=f"  {aktiv} von {len(zustand['funde'])} aktiv · "
+                                  "Klick auf ☑ wählt ab")
+
+    def umschalten(ereignis):
+        zeile = liste.identify_row(ereignis.y)
+        spalte = liste.identify_column(ereignis.x)
+        if zeile and spalte == "#1":
+            if veraltet_melden():
+                return
+            fund = zustand["funde"][int(zeile)]
+            fund["aktiv"] = not fund.get("aktiv", True)
+            neu_berechnen()
+            liste.selection_set(zeile)
+
+    def umschalten_taste(_ereignis):
+        auswahl = liste.selection()
+        if auswahl and not veraltet_melden():
+            fund = zustand["funde"][int(auswahl[0])]
+            fund["aktiv"] = not fund.get("aktiv", True)
+            neu_berechnen()
+            liste.selection_set(auswahl[0])
+        return "break"
+
+    liste.bind("<Button-1>", umschalten)
+    liste.bind("<space>", umschalten_taste)
+
+    def von_hand_hinzufuegen():
+        if veraltet_melden():
+            return
+        if zustand["quelle"] is None:  # noch nicht bereinigt: ganz von Hand arbeiten
+            zustand["quelle"] = text_lesen(original)
+            vorgang_beginnen(zustand["quelle"])
+        try:
+            wert = original.get("sel.first", "sel.last").strip()
+        except tk.TclError:
+            status("Bitte zuerst im Originaltext die fehlende Angabe markieren.",
+                   warnung=True)
+            return
+        if len(wert) < 2:
+            status("Die Markierung ist zu kurz.", warnung=True)
+            return
+        typ = next(k for k, v in TYPEN.items() if v == art_wahl.get())
+        for fund in zustand["funde"]:
+            if fund["text"] == wert:
+                fund["aktiv"] = True
+                fund["typ"] = typ
+                break
+        else:
+            zustand["funde"].append({"text": wert, "typ": typ, "quelle": "von Hand",
+                                     "aktiv": True})
+        neu_berechnen()
+        status(f"„{wert}“ als {art_wahl.get()} hinzugefügt.")
+
+    def bereinigen():
+        if zustand["laeuft"]:
+            return
+        inhalt = text_lesen(original)
+        modell = modell_wahl.get()
+        if not inhalt.strip():
+            status("Bitte zuerst einen Text einfügen.", warnung=True)
+            return
+        if not modell:
+            modelle_aktualisieren()
+            modell = modell_wahl.get()
+            if not modell:
+                return
+        zustand["laeuft"] = True
+        zustand["start"] = time.perf_counter()
+        zustand["abbruch"] = abbruch = Abbruch()
+        knopf_bereinigen.configure(text="Abbrechen")
+        knopf_entwurf.configure(state="disabled")
+        threading.Thread(target=arbeiten, args=(modell, inhalt, abbruch), daemon=True).start()
+        uhr(modell)
+
+    def arbeiten(modell, inhalt, abbruch):
+        try:
+            ergebnisse.put(("ok", modell, durchlauf(modell, inhalt, abbruch)))
+        except AbgebrochenFehler:
+            ergebnisse.put(("abgebrochen", modell, None))
+        except urllib.error.URLError:
+            ergebnisse.put(("fehler", modell, "Ollama antwortet nicht. "
+                                              "Bitte die Ollama-App starten."))
+        except (RuntimeError, OSError, ValueError) as fehler:
+            ergebnisse.put(("fehler", modell, str(fehler)))
+
+    def uhr(modell):
+        try:
+            art, modell, daten = ergebnisse.get_nowait()
+        except queue.Empty:
+            sekunden = time.perf_counter() - zustand["start"]
+            if not zustand["abbruch"].abgebrochen:
+                status(f"{modell} rechnet … {zahl(sekunden)} s  (auf diesem Rechner "
+                       "dauert es etwas)")
+            schnecke_zeigen(int(sekunden * 4))
+            welle_setzen(sekunden * 3)
+            wurzel.after(250, lambda: uhr(modell))
+            return
+        schnecke_verstecken()
+        welle_setzen(0.0)
+        zustand["laeuft"] = False
+        knopf_bereinigen.configure(state="normal", text="Bereinigen")
+        knopf_entwurf.configure(state="normal")
+        if art == "abgebrochen" or zustand["abbruch"].abgebrochen:
+            status("Abgebrochen. Es wurde nichts geändert.")
+            return
+        if art == "fehler":
+            status(daten, warnung=True)
+            return
+        # Ab jetzt gehören die Funde zu genau diesem Text
+        zustand["quelle"] = daten["text"]
+        vorgang_beginnen(daten["text"])
+        vorgaenge_anzeigen(auswaehlen=zustand["vorgang"])
+        # Von Hand ergänzte Funde bleiben erhalten, wenn sie auch im neuen Text stehen
+        von_hand = [f for f in zustand["funde"] if f.get("quelle") == "von Hand"
+                    and f["text"] in daten["text"]]
+        neue = daten["funde"]
+        bekannte = {f["text"] for f in neue}
+        alle = neue + [f for f in von_hand if f["text"] not in bekannte]
+        # Liste in der Reihenfolge, in der die Angaben im Text stehen
+        inhalt = daten["text"]
+        alle.sort(key=lambda f: inhalt.find(f["text"]) % (len(inhalt) + 1))
+        zustand["funde"] = alle
+        neu_berechnen()
+        veraltet_pruefen()  # wurde der Text während des Rechnens geändert?
+        eintraege = mess_eintraege(modell, daten)
+        eintraege.append((f"{len(neue)} Funde", False))
+        if daten["netz_anzahl"]:
+            eintraege.append((f"{daten['netz_anzahl']} davon Sicherheitsnetz", True))
+        verworfen = daten["roh_anzahl"] - daten["modell_anzahl"]
+        if verworfen > 0:
+            eintraege.append((f"{verworfen} verworfen", False))
+        schildchen_zeigen(eintraege)
+
+    def mess_eintraege(modell, daten):
+        """Schildchen für Dauer, Modell, CPU/GPU (Tipp des Dozenten: immer mitzeigen)."""
+        eintraege = [(f"Dauer {zahl(daten['dauer'], 1)} s", False), (modell, False),
+                     (daten["prozessor"], daten["prozessor"] == "100 % CPU")]
+        if daten["cpu"]:
+            eintraege.append((f"CPU Ø {zahl(daten['cpu'][0])} % · max "
+                              f"{zahl(daten['cpu'][1])} %", False))
+        if daten["gpu"]:
+            eintraege.append((f"GPU Ø {zahl(daten['gpu'][0])} % · max "
+                              f"{zahl(daten['gpu'][1])} %", False))
+        return eintraege
+
+    # ---------- Antwort lokal entwerfen (Text erscheint Stück für Stück) ----------
+    entwurf_fertig = queue.Queue()
+
+    def entwerfen():
+        if zustand["laeuft"]:
+            return
+        vorlage = text_lesen(sauber)
+        if not vorlage.strip() or not zustand["zuordnung"]:
+            hinweis2.configure(text="Bitte zuerst in Reiter 1 einen Text bereinigen.",
+                               fg=WARNUNG)
+            return
+        if zustand["veraltet"]:
+            hinweis2.configure(text="Originaltext in Reiter 1 geändert – bitte zuerst "
+                                    "neu bereinigen.", fg=WARNUNG)
+            return
+        modell = modell_wahl.get()
+        if not modell:
+            modelle_aktualisieren()
+            modell = modell_wahl.get()
+            if not modell:
+                return
+        zustand["laeuft"] = True
+        zustand["start"] = time.perf_counter()
+        zustand["abbruch"] = abbruch = Abbruch()
+        vorgaenge_anzeigen(auswaehlen=zustand["vorgang"])  # Entwurf gehört zur aktuellen Mail
+        text_setzen(antwort, "")
+        text_setzen(echt, "")
+        hinweis2.configure(text="", fg=LEISE)
+        knopf_entwurf.configure(text="Abbrechen")
+        knopf_bereinigen.configure(state="disabled")
+        stuecke = queue.Queue()
+
+        def schreiben():
+            try:
+                entwurf_fertig.put(("ok", entwurf_durchlauf(modell, vorlage, stuecke.put,
+                                                            abbruch)))
+            except AbgebrochenFehler:
+                entwurf_fertig.put(("abgebrochen", None))
+            except urllib.error.URLError:
+                entwurf_fertig.put(("fehler", "Ollama antwortet nicht. "
+                                              "Bitte die Ollama-App starten."))
+            except (RuntimeError, OSError, ValueError) as fehler:
+                entwurf_fertig.put(("fehler", str(fehler)))
+
+        threading.Thread(target=schreiben, daemon=True).start()
+        entwurf_uhr(modell, stuecke)
+
+    def entwurf_uhr(modell, stuecke):
+        while True:  # neue Textstücke anhängen
+            try:
+                antwort.insert("end", stuecke.get_nowait())
+                antwort.see("end")
+            except queue.Empty:
+                break
+        try:
+            art, daten = entwurf_fertig.get_nowait()
+        except queue.Empty:
+            sekunden = time.perf_counter() - zustand["start"]
+            if not zustand["abbruch"].abgebrochen:
+                status(f"{modell} schreibt einen Entwurf … {zahl(sekunden)} s")
+            schnecke_zeigen(int(sekunden * 4))
+            welle_setzen(sekunden * 3)
+            wurzel.after(150, lambda: entwurf_uhr(modell, stuecke))
+            return
+        while not stuecke.empty():
+            antwort.insert("end", stuecke.get_nowait())
+        schnecke_verstecken()
+        welle_setzen(0.0)
+        zustand["laeuft"] = False
+        knopf_entwurf.configure(state="normal", text="Antwort lokal entwerfen")
+        knopf_bereinigen.configure(state="normal")
+        if art == "abgebrochen" or zustand["abbruch"].abgebrochen:
+            text_setzen(antwort, "")
+            status("Entwurf abgebrochen.")
+            return
+        if art == "fehler":
+            status(daten, warnung=True)
+            return
+        # Fettdruck-Sternchen (Markdown) mancher Modelle entfernen
+        text_setzen(antwort, text_lesen(antwort).replace("**", "").strip())
+        einsetzen()
+        erfunden = erfundene_namen(text_lesen(antwort))
+        if erfunden:
+            hinweis2.configure(text="Achtung, Name erfunden: " + ", ".join(erfunden)
+                                    + " – bitte prüfen", fg=WARNUNG)
+        woerter = len(text_lesen(antwort).split())
+        schildchen_zeigen(mess_eintraege(modell, daten) + [(f"Entwurf {woerter} Wörter", False)])
+
+    # ---------- Farbwelt wechseln ----------
+    def farbwelt_wechseln(name):
+        if name == FARBWELT or name not in FARBWELTEN:
+            return
+        alt_bg, alt_leise = HINTERGRUND.lower(), LEISE.lower()
+        farbwelt_setzen(name)
+        ersatz = {alt_bg: HINTERGRUND, alt_leise: LEISE}
+
+        def alle(widget):
+            yield widget
+            for kind in widget.winfo_children():
+                yield from alle(kind)
+
+        for widget in list(alle(wurzel)):
+            if isinstance(widget, PillKnopf):
+                if widget._bg.lower() == alt_bg:
+                    widget._bg = HINTERGRUND
+                tk.Canvas.configure(widget, bg=widget._bg)
+                widget._zeichnen()
+            elif isinstance(widget, Karte):
+                widget.neu_zeichnen()
+            elif isinstance(widget, FarbPunkt):
+                widget.aktiv = widget.name == name
+                widget.zeichnen()
+            elif isinstance(widget, LeerHinweis):
+                widget.faerben()
+            elif not isinstance(widget, (ttk.Widget, tk.Toplevel)) or widget is wurzel:
+                for option in ("bg", "fg"):
+                    try:
+                        wert = str(widget.cget(option)).lower()
+                    except tk.TclError:
+                        continue
+                    if wert in ersatz:
+                        widget.configure(**{option: ersatz[wert]})
+        stil.configure(".", background=HINTERGRUND)
+        sauber.tag_configure("ph", background=HINTERGRUND)
+        kopf_zeichnen()
+        if zustand["schilder"]:
+            schildchen_zeigen(zustand["schilder"])
+
+    def einsetzen():
+        if not gewaehlte_zuordnung():
+            hinweis2.configure(text="Bitte zuerst in Reiter 1 einen Text bereinigen.",
+                               fg=WARNUNG)
+            return
+        vorgang = gewaehlter_vorgang()
+        zuordnung = gewaehlte_zuordnung()
+        _, anzahl, unbekannt = zurueckuebersetzen(text_lesen(antwort), zuordnung)
+        ergebnis, stellen = zurueckuebersetzen_stellen(text_lesen(antwort), zuordnung)
+        text_setzen(echt, ergebnis)
+        for anfang, ende, _platzhalter in stellen:
+            echt.tag_add("ein", f"1.0+{anfang}c", f"1.0+{ende}c")
+        mail = f" (Mail {vorgang['nr']})" if vorgang else ""
+        if unbekannt:
+            hinweis2.configure(text=f"{anzahl} ersetzt{mail} · unbekannt: {', '.join(unbekannt)}"
+                                    " – passt die Antwort zur gewählten Mail?", fg=WARNUNG)
+        else:
+            hinweis2.configure(text=f"{anzahl} Platzhalter ersetzt{mail}", fg=LEISE)
+
+    original.bind("<Control-Return>", lambda _e: (bereinigen(), "break")[1])
+    antwort.bind("<Control-Return>", lambda _e: (einsetzen(), "break")[1])
+
+    # Figuren in den leeren Textfeldern (verschwinden, sobald Text drinsteht)
+    LeerHinweis(original, "katze", "Fügen Sie hier eine Mail ein. Namen und Kontaktdaten "
+                                   "werden auf Ihrem Rechner unkenntlich gemacht.")
+    LeerHinweis(sauber, "eule", "Hier erscheint der bereinigte Text. "
+                                "Lesen Sie ihn vor dem Senden gegen.")
+    funde_hinweis = LeerHinweis(liste, "hund", "Hier erscheinen die gefundenen Angaben. "
+                                               "Klicken Sie dazu auf „Bereinigen“.",
+                                hoehe_figur=78, rely=0.55)
+    LeerHinweis(echt, "taube", "Hier kommt die Antwort mit den echten Angaben zurück.")
+    LeerHinweis(antwort, "eichhoernchen", "Fügen Sie hier die Antwort der Cloud-KI "
+                                          "mit den Platzhaltern ein – oder lassen Sie "
+                                          "das lokale Modell einen Entwurf schreiben.")
+
+    reiter_wechseln(0)
+    modelle_aktualisieren()
+    original.focus_set()
+    wurzel.mainloop()
+
+
+if __name__ == "__main__":
+    main()
