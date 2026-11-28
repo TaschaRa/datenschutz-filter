@@ -499,7 +499,58 @@ def modelle_laden():
     return sorted(namen)
 
 
-def personendaten_finden(modell, text, abbruch=None):
+# Ollama arbeitet hier mit 4096 Tokens für Anweisung, Text und Antwort zusammen.
+# Abschnitte von höchstens 6000 Zeichen (gut 1.500 Tokens) passen sicher hinein.
+ABSCHNITT_ZEICHEN = 6000
+
+
+def abschnitte_bilden(text, hoechstens=ABSCHNITT_ZEICHEN):
+    """Teilt lange Texte an Zeilengrenzen in Abschnitte.
+
+    Die letzte Zeile eines Abschnitts steht auch am Anfang des nächsten, damit
+    Angaben an der Grenze (z. B. Straße / Ort) nicht verloren gehen.
+    """
+    if len(text) <= hoechstens:
+        return [text]
+    teile = []
+    for zeile in text.splitlines(keepends=True):
+        while len(zeile) > hoechstens:  # sehr lange Zeile: an Satzende oder Leerzeichen teilen
+            schnitt = max(zeile.rfind(". ", 0, hoechstens), zeile.rfind(" ", 0, hoechstens))
+            schnitt = schnitt + 1 if schnitt > 0 else hoechstens
+            teile.append(zeile[:schnitt])
+            zeile = zeile[schnitt:]
+        teile.append(zeile)
+    abschnitte, aktuell, laenge = [], [], 0
+    for teil in teile:
+        if aktuell and laenge + len(teil) > hoechstens:
+            abschnitte.append("".join(aktuell))
+            letzte = aktuell[-1]
+            aktuell = [letzte] if len(letzte) + len(teil) <= hoechstens else []
+            laenge = sum(map(len, aktuell))
+        aktuell.append(teil)
+        laenge += len(teil)
+    if aktuell:
+        abschnitte.append("".join(aktuell))
+    return abschnitte
+
+
+def personendaten_finden(modell, text, abbruch=None, fortschritt=None):
+    """Fragt das Modell nach Personendaten; lange Texte Abschnitt für Abschnitt.
+
+    fortschritt(nummer, anzahl) wird vor jedem Abschnitt aufgerufen.
+    """
+    abschnitte = abschnitte_bilden(text)
+    funde = []
+    for nummer, abschnitt in enumerate(abschnitte, 1):
+        if abbruch and abbruch.abgebrochen:
+            raise AbgebrochenFehler()
+        if fortschritt:
+            fortschritt(nummer, len(abschnitte))
+        funde += _abschnitt_pruefen(modell, abschnitt, abbruch)
+    return funde
+
+
+def _abschnitt_pruefen(modell, text, abbruch=None):
     """Fragt das Modell nach Personendaten, Antwort im festen JSON-Format."""
     daten = {
         "model": modell,
@@ -734,16 +785,18 @@ def mit_messung(modell, aufgabe):
     }
 
 
-def durchlauf(modell, text, abbruch=None):
+def durchlauf(modell, text, abbruch=None, fortschritt=None):
     """Ein Bereinigungs-Durchlauf mit Zeit- und Auslastungsmessung.
 
     Nach dem Modell prüft das Sicherheitsnetz feste Formate (E-Mail, IBAN, IP, @-Namen).
     """
-    roh, messung = mit_messung(modell, lambda: personendaten_finden(modell, text, abbruch))
+    roh, messung = mit_messung(
+        modell, lambda: personendaten_finden(modell, text, abbruch, fortschritt))
     vom_modell = funde_pruefen(text, roh)
     funde = sicherheitsnetz(text, vom_modell)
     return {"funde": funde, "roh_anzahl": len(roh), "modell_anzahl": len(vom_modell),
-            "netz_anzahl": len(funde) - len(vom_modell), "text": text, **messung}
+            "netz_anzahl": len(funde) - len(vom_modell), "text": text,
+            "abschnitte": len(abschnitte_bilden(text)), **messung}
 
 
 ENTWURF_ANWEISUNG = (
@@ -811,6 +864,32 @@ def erfundene_namen(entwurf):
     """Findet „Frau X“ / „Herr X“ ohne Platzhalter: dann hat das Modell einen Namen erfunden."""
     return sorted({m.group(0) for m in
                    re.finditer(r"\b(?:Frau|Herr|Herrn)\s+(?!\[)[A-ZÄÖÜ][\wäöüß-]+", entwurf)})
+
+
+# Telefonnummern nur für die Prüfung der Cloud-Antwort (beim Bereinigen findet sie das Modell)
+TELEFON_MUSTER = re.compile(r"(?<![\w+])(?:\+\d{2}|0)\d[\d /-]{4,}\d(?![\w])")
+
+
+def antwort_pruefen(antwort, zuordnung):
+    """Sucht in der Antwort einer KI (mit Platzhaltern) nach Angaben, die nicht von der
+    Person stammen: erfundene Namen, E-Mails, Telefon, IBAN, IP, @-Namen.
+
+    Rückgabe: Liste [(Art zur Anzeige, Text)] in der Reihenfolge im Text.
+    """
+    echte = set(zuordnung.values())
+    gefunden = [(m.start(), "Name", m.group(0))
+                for m in re.finditer(r"\b(?:Frau|Herr|Herrn)\s+(?!\[)[A-ZÄÖÜ][\wäöüß-]+", antwort)]
+    for fund in sicherheitsnetz(antwort, []):
+        gefunden.append((antwort.find(fund["text"]), TYPEN[fund["typ"]], fund["text"]))
+    for m in TELEFON_MUSTER.finditer(antwort):
+        if sum(z.isdigit() for z in m.group(0)) >= 7 and not any(
+                m.group(0) in text for _, _, text in gefunden):
+            gefunden.append((m.start(), "Telefon", m.group(0).strip()))
+    ergebnis = []
+    for _, art, text in sorted(gefunden):
+        if text not in echte and (art, text) not in ergebnis:
+            ergebnis.append((art, text))
+    return ergebnis
 
 
 def entwurf_durchlauf(modell, text, stueck, abbruch=None):
@@ -1618,6 +1697,9 @@ def main():
     # Platzhalter im bereinigten Text und eingesetzte Angaben hervorheben
     sauber.tag_configure("ph", background=HINTERGRUND)
     echt.tag_configure("ein", background=MARKIERT)
+    # Von der KI erfundene Angaben: rot unterstrichen (nicht nur Farbe, auch Linie)
+    echt.tag_configure("fremd", foreground=WARNUNG, underline=True)
+    echt.tag_raise("fremd")
 
     def kaertchen_fuer(feld, tag, beschreiben):
         """Zeigt beim Darüberfahren ein Kärtchen mit der Bedeutung der Stelle."""
@@ -2029,14 +2111,17 @@ def main():
         zustand["laeuft"] = True
         zustand["start"] = time.perf_counter()
         zustand["abbruch"] = abbruch = Abbruch()
+        zustand["abschnitt"] = None
         knopf_bereinigen.configure(text="Abbrechen")
         knopf_entwurf.configure(state="disabled")
         threading.Thread(target=arbeiten, args=(modell, inhalt, abbruch), daemon=True).start()
         uhr(modell)
 
     def arbeiten(modell, inhalt, abbruch):
+        def fortschritt(nummer, anzahl):
+            zustand["abschnitt"] = (nummer, anzahl)
         try:
-            ergebnisse.put(("ok", modell, durchlauf(modell, inhalt, abbruch)))
+            ergebnisse.put(("ok", modell, durchlauf(modell, inhalt, abbruch, fortschritt)))
         except AbgebrochenFehler:
             ergebnisse.put(("abgebrochen", modell, None))
         except urllib.error.URLError:
@@ -2051,7 +2136,9 @@ def main():
         except queue.Empty:
             sekunden = time.perf_counter() - zustand["start"]
             if not zustand["abbruch"].abgebrochen:
-                status(f"{modell} rechnet … {zahl(sekunden)} s  (auf diesem Rechner "
+                nummer, anzahl = zustand.get("abschnitt") or (1, 1)
+                teil = f"Abschnitt {nummer} von {anzahl} · " if anzahl > 1 else ""
+                status(f"{modell} rechnet … {teil}{zahl(sekunden)} s  (auf diesem Rechner "
                        "dauert es etwas)")
             schnecke_zeigen(int(sekunden * 4))
             welle_setzen(sekunden * 3)
@@ -2086,6 +2173,8 @@ def main():
         veraltet_pruefen()  # wurde der Text während des Rechnens geändert?
         eintraege = mess_eintraege(modell, daten)
         eintraege.append((f"{len(neue)} Funde", False))
+        if daten["abschnitte"] > 1:
+            eintraege.append((f"{daten['abschnitte']} Abschnitte", False))
         if daten["netz_anzahl"]:
             eintraege.append((f"{daten['netz_anzahl']} davon Sicherheitsnetz", True))
         verworfen = daten["roh_anzahl"] - daten["modell_anzahl"]
@@ -2185,11 +2274,7 @@ def main():
             return
         # Fettdruck-Sternchen (Markdown) mancher Modelle entfernen
         text_setzen(antwort, text_lesen(antwort).replace("**", "").strip())
-        einsetzen()
-        erfunden = erfundene_namen(text_lesen(antwort))
-        if erfunden:
-            hinweis2.configure(text="Achtung, Name erfunden: " + ", ".join(erfunden)
-                                    + " – bitte prüfen", fg=WARNUNG)
+        einsetzen()  # prüft auch auf erfundene Namen und fremde Angaben
         woerter = len(text_lesen(antwort).split())
         schildchen_zeigen(mess_eintraege(modell, daten) + [(f"Entwurf {woerter} Wörter", False)])
 
@@ -2245,10 +2330,27 @@ def main():
         text_setzen(echt, ergebnis)
         for anfang, ende, _platzhalter in stellen:
             echt.tag_add("ein", f"1.0+{anfang}c", f"1.0+{ende}c")
+        # Angaben, die nicht von der Person stammen (von der KI erfunden), markieren
+        fremd = antwort_pruefen(text_lesen(antwort), zuordnung)
+        for _art, text in fremd:
+            anfang = "1.0"
+            while True:
+                anfang = echt.search(text, anfang, stopindex="end")
+                if not anfang:
+                    break
+                ende = f"{anfang}+{len(text)}c"
+                echt.tag_add("fremd", anfang, ende)
+                anfang = ende
         mail = f" (Mail {vorgang['nr']})" if vorgang else ""
         if unbekannt:
             hinweis2.configure(text=f"{anzahl} ersetzt{mail} · unbekannt: {', '.join(unbekannt)}"
                                     " – passt die Antwort zur gewählten Mail?", fg=WARNUNG)
+        elif fremd:
+            liste_fremd = ", ".join(f"{art} {text}" for art, text in fremd[:3])
+            if len(fremd) > 3:
+                liste_fremd += f" und {len(fremd) - 3} weitere"
+            hinweis2.configure(text=f"Achtung, nicht von Ihnen: {liste_fremd} – bitte prüfen",
+                               fg=WARNUNG)
         else:
             hinweis2.configure(text=f"{anzahl} Platzhalter ersetzt{mail}", fg=LEISE)
 

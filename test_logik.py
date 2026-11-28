@@ -10,7 +10,8 @@ import unittest
 import urllib.error
 
 import datenschutz_filter
-from datenschutz_filter import (Abbruch, AbgebrochenFehler, antwort_umwandeln, erfundene_namen,
+from datenschutz_filter import (Abbruch, AbgebrochenFehler, abschnitte_bilden, antwort_pruefen,
+                                antwort_umwandeln, erfundene_namen,
                                 funde_pruefen, ersetzen, im_text_finden,
                                 personen_zusammenfassen, sicherheitsnetz, wert_saeubern,
                                 zuordnung_bilden, zurueckuebersetzen,
@@ -228,6 +229,63 @@ class TestAbbrechen(unittest.TestCase):
         datenschutz_filter.OLLAMA_URL = "http://127.0.0.1:1"
         with self.assertRaises(urllib.error.URLError):
             datenschutz_filter._anfrage("/api/tags", timeout=2)
+
+
+class TestAntwortPruefen(unittest.TestCase):
+    def test_findet_fremde_angaben(self):
+        antwort = ("Guten Tag [NAME_2], Frau Müller meldet sich unter 0800 123 4567 oder "
+                   "service@shop.example. Ihre IBAN [BANK_1] ist hinterlegt.")
+        self.assertEqual(antwort_pruefen(antwort, {"[NAME_2]": "Jana Wiesner"}), [
+            ("Name", "Frau Müller"), ("Telefon", "0800 123 4567"),
+            ("E-Mail", "service@shop.example")])
+
+    def test_keine_fehlalarme(self):
+        antwort = ("Guten Tag [NAME_1], Ihre Bestellung 100234 vom 20.11.2026 über 34,90 € "
+                   "ist unterwegs. Frau [NAME_1] kann das Paket annehmen. Ihr Kundenservice")
+        self.assertEqual(antwort_pruefen(antwort, {"[NAME_1]": "Jana Wiesner"}), [])
+
+
+class TestAbschnitte(unittest.TestCase):
+    def test_kurzer_text_bleibt_ganz(self):
+        self.assertEqual(abschnitte_bilden("Hallo\nWelt", 100), ["Hallo\nWelt"])
+
+    def test_langer_text_wird_geteilt_und_nichts_fehlt(self):
+        zeilen = [f"Zeile {i}: Text mit etwas Inhalt.\n" for i in range(200)]
+        text = "".join(zeilen)
+        abschnitte = abschnitte_bilden(text, 500)
+        self.assertGreater(len(abschnitte), 1)
+        self.assertTrue(all(len(a) <= 500 for a in abschnitte))
+        for zeile in zeilen:  # jede Zeile steckt in mindestens einem Abschnitt
+            self.assertTrue(any(zeile in a for a in abschnitte), zeile)
+        for vorne, hinten in zip(abschnitte, abschnitte[1:]):  # Überlappung an der Grenze
+            self.assertTrue(hinten.startswith(vorne.splitlines(keepends=True)[-1]))
+
+    def test_sehr_lange_zeile_wird_geteilt(self):
+        text = "Wort " * 400  # 2000 Zeichen ohne Zeilenumbruch
+        abschnitte = abschnitte_bilden(text, 300)
+        self.assertTrue(all(len(a) <= 300 for a in abschnitte))
+        self.assertEqual(text.split(), " ".join(abschnitte).split()[:len(text.split())])
+
+    def test_funde_aus_allen_abschnitten(self):
+        gefragt = []
+
+        def falsches_modell(modell, abschnitt, abbruch=None):
+            gefragt.append(abschnitt)
+            return [{"text": "Jana Wiesner" if "Jana" in abschnitt else "Tobias Wiesner",
+                     "typ": "NAME"}]
+        alt = datenschutz_filter._abschnitt_pruefen
+        datenschutz_filter._abschnitt_pruefen = falsches_modell
+        try:
+            text = "Jana Wiesner schreibt.\n" + "Füllzeile ohne Angaben.\n" * 400 + "Tobias Wiesner\n"
+            schritte = []
+            funde = datenschutz_filter.personendaten_finden(
+                "x", text, fortschritt=lambda n, a: schritte.append((n, a)))
+        finally:
+            datenschutz_filter._abschnitt_pruefen = alt
+        self.assertGreater(len(gefragt), 1)
+        self.assertEqual(schritte[-1][0], schritte[-1][1])
+        self.assertIn("Jana Wiesner", [f["text"] for f in funde])
+        self.assertIn("Tobias Wiesner", [f["text"] for f in funde])
 
 
 class TestStartklar(unittest.TestCase):
