@@ -230,5 +230,35 @@ class TestAbbrechen(unittest.TestCase):
             datenschutz_filter._anfrage("/api/tags", timeout=2)
 
 
+class TestStartklar(unittest.TestCase):
+    """Ollama starten, ohne wirklich etwas zu starten (Funktionen werden ersetzt)."""
+
+    def setUp(self):
+        self.alt = (datenschutz_filter.ollama_laeuft, datenschutz_filter.ollama_pfade,
+                    datenschutz_filter.os.startfile, datenschutz_filter._warten_bis_bereit)
+
+    def tearDown(self):
+        (datenschutz_filter.ollama_laeuft, datenschutz_filter.ollama_pfade,
+         datenschutz_filter.os.startfile, datenschutz_filter._warten_bis_bereit) = self.alt
+
+    def test_laeuft_schon(self):
+        datenschutz_filter.ollama_laeuft = lambda: True
+        self.assertEqual(datenschutz_filter.ollama_starten(), "lief")
+
+    def test_nicht_installiert(self):
+        datenschutz_filter.ollama_laeuft = lambda: False
+        datenschutz_filter.ollama_pfade = lambda: (r"C:\gibt\es\nicht.exe", r"C:\auch\nicht.exe")
+        self.assertEqual(datenschutz_filter.ollama_starten(), "fehlt")
+
+    def test_startet_die_app(self):
+        gestartet = []
+        datenschutz_filter.ollama_laeuft = lambda: False
+        datenschutz_filter.ollama_pfade = lambda: (__file__, r"C:\auch\nicht.exe")
+        datenschutz_filter.os.startfile = gestartet.append
+        datenschutz_filter._warten_bis_bereit = lambda _s: True
+        self.assertEqual(datenschutz_filter.ollama_starten(), "gestartet")
+        self.assertEqual(gestartet, [__file__])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

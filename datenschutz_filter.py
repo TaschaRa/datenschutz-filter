@@ -12,9 +12,11 @@ import http.client
 import io
 import json
 import math
+import os
 import queue
 import re
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -540,6 +542,74 @@ def andere_modelle_entladen(modell):
                 _anfrage("/api/generate", {"model": name, "keep_alive": 0}, timeout=30)
     except (OSError, ValueError):
         pass
+
+
+# --------------------------------------------------------------------------
+# Startklar: Ollama bei Bedarf starten und das Modell vorladen
+# --------------------------------------------------------------------------
+
+VORLADEN_HALTEN = "10m"  # so lange bleibt ein vorgeladenes Modell im Arbeitsspeicher
+
+
+def ollama_pfade():
+    """Wo Ollama für den eigenen Benutzer installiert ist: (App mit Symbol, Server)."""
+    ordner = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama")
+    return os.path.join(ordner, "ollama app.exe"), os.path.join(ordner, "ollama.exe")
+
+
+def ollama_laeuft():
+    try:
+        _anfrage("/api/version", timeout=2)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _warten_bis_bereit(sekunden):
+    ende = time.monotonic() + sekunden
+    while time.monotonic() < ende:
+        if ollama_laeuft():
+            return True
+        time.sleep(1)
+    return False
+
+
+def ollama_starten(warten=45):
+    """Startet Ollama, falls es nicht läuft. Rückgabe: "lief", "gestartet",
+    "fehlt" (nicht installiert) oder "keine_antwort"."""
+    if ollama_laeuft():
+        return "lief"
+    app, server = ollama_pfade()
+    if not os.path.exists(app) and not os.path.exists(server):
+        return "fehlt"
+    if os.path.exists(app):
+        os.startfile(app)  # wie ein Klick im Startmenü (mit Lama in der Taskleiste)
+        if _warten_bis_bereit(warten):
+            return "gestartet"
+    # Läuft die App schon, aber ihr Hintergrunddienst nicht: Dienst selbst starten.
+    if os.path.exists(server):
+        subprocess.Popen([server, "serve"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW
+                         | subprocess.DETACHED_PROCESS)
+        if _warten_bis_bereit(20):
+            return "gestartet"
+    return "keine_antwort"
+
+
+def modell_geladen(modell):
+    """True, wenn das Modell gerade im Arbeitsspeicher liegt."""
+    try:
+        return any(m.get("name") == modell or m.get("model") == modell
+                   for m in _anfrage("/api/ps", timeout=3).get("models", []))
+    except (OSError, ValueError):
+        return False
+
+
+def modell_vorladen(modell):
+    """Lädt das Modell in den Arbeitsspeicher, ohne etwas zu fragen."""
+    andere_modelle_entladen(modell)
+    _anfrage("/api/generate", {"model": modell, "keep_alive": VORLADEN_HALTEN}, timeout=300)
 
 
 def prozessor_anzeige(modell):
@@ -1258,6 +1328,8 @@ def main():
         kopf.create_text(tx, mitte + px(20), text=untertitel, font=UNTERZEILE, fill=LEISE,
                          anchor="w", tags="deko")
         kopf.coords(block_fenster, b - AUSSEN, mitte)
+        if "bereit_fenster" in zustand:  # Startklar-Punkt unter der Modellwahl
+            kopf.coords(zustand["bereit_fenster"], b - AUSSEN, mitte + px(28))
         # Punktmuster zwischen Titel und Modellwahl: Punkte unterschiedlich groß wie
         # eine ruhige Welle, weich ein- und ausgeblendet. Beim Rechnen wogt die Welle.
         links = tx + max(TITEL.measure("Datenschutz-Filter"), UNTERZEILE.measure(untertitel)) + px(48)
@@ -1539,8 +1611,8 @@ def main():
         except OSError:
             modell_box.configure(values=[])
             modell_wahl.set("")
-            status("Ollama antwortet nicht. Bitte die Ollama-App starten und "
-                   "auf ↻ klicken.", warnung=True)
+            status("Ollama antwortet nicht. Ein Klick auf ↻ startet es.", warnung=True)
+            bereit_zeigen("aus")
             return
         modell_box.configure(values=namen)
         if modell_wahl.get() not in namen:
@@ -1550,8 +1622,126 @@ def main():
             status("Keine lokalen Modelle gefunden. Bitte zuerst ein Modell laden.",
                    warnung=True)
 
-    PillKnopf(modellblock, "↻", modelle_aktualisieren, klein=True).pack(
+    PillKnopf(modellblock, "↻", lambda: startklar(), klein=True).pack(
         side="left", padx=(px(6), 0))
+
+    # ---------- Startklar: Punkt zeigt, ob Ollama läuft und das Modell geladen ist ----------
+    BEREIT_FARBEN = {"aus": "#9A9A94", "startet": "#D9A520", "laedt": "#D9A520",
+                     "bereit": "#3E8A54", "schlaeft": "#3E8A54", "fehlt": WARNUNG}
+    BEREIT_TEXTE = {"aus": "Ollama aus", "startet": "Ollama startet …",
+                    "laedt": "Modell lädt …", "bereit": "bereit",
+                    "schlaeft": "Modell nicht geladen", "fehlt": "Ollama fehlt"}
+    bereit_rahmen = tk.Frame(kopf, bg=HINTERGRUND, cursor="hand2")
+    zustand["bereit_fenster"] = kopf.create_window(0, 0, window=bereit_rahmen, anchor="ne")
+    punkt_groesse = px(12)
+    bereit_punkt = tk.Canvas(bereit_rahmen, width=punkt_groesse + 2, height=punkt_groesse + 2,
+                             bg=HINTERGRUND, highlightthickness=0, bd=0, cursor="hand2")
+    bereit_punkt.pack(side="right", padx=(px(6), px(4)))  # Punkt bleibt rechts fest stehen
+    bereit_text = tk.Label(bereit_rahmen, text="…", bg=HINTERGRUND, fg=LEISE,
+                           font=SCHRIFT_KLEIN, cursor="hand2", anchor="w")
+    bereit_text.pack(side="right")
+    bereit_meldungen = queue.Queue()
+    zustand["bereit"] = {"art": "", "beschaeftigt": 0}  # Zahl laufender Hintergrundaufgaben
+
+    def bereit_zeigen(art):
+        zustand["bereit"]["art"] = art
+        farbe = BEREIT_FARBEN[art]
+        bereit_punkt.delete("all")
+        voll = art != "schlaeft"  # nicht geladen: nur ein Ring
+        bereit_punkt.create_oval(1, 1, punkt_groesse, punkt_groesse, outline=farbe,
+                                 width=max(1, round(2 * FAKTOR)), fill=farbe if voll else "")
+        bereit_text.configure(text=BEREIT_TEXTE[art])
+
+    def im_hintergrund(aufgabe):
+        """Führt aufgabe() in einem eigenen Faden aus; Meldungen kommen über die Warteschlange."""
+        zustand["bereit"]["beschaeftigt"] += 1
+
+        def faden():
+            try:
+                aufgabe()
+            except Exception as fehler:  # nie den Faden stumm sterben lassen
+                bereit_meldungen.put(("fehler", str(fehler)))
+            finally:
+                bereit_meldungen.put(("fertig", None))
+        threading.Thread(target=faden, daemon=True).start()
+
+    def startklar():
+        """Ollama starten, falls nötig, Modelle holen, Standardmodell vorladen."""
+        if zustand["bereit"]["beschaeftigt"]:
+            return
+
+        def aufgabe():
+            if not ollama_laeuft():
+                bereit_meldungen.put(("art", "startet"))
+            ergebnis = ollama_starten()
+            if ergebnis == "fehlt":
+                bereit_meldungen.put(("art", "fehlt"))
+                bereit_meldungen.put(("status", "Ollama ist auf diesem Rechner nicht installiert."))
+                return
+            if ergebnis == "keine_antwort":
+                bereit_meldungen.put(("art", "aus"))
+                bereit_meldungen.put(("status", "Ollama ließ sich nicht starten. Bitte die "
+                                                "Ollama-App im Startmenü öffnen."))
+                return
+            bereit_meldungen.put(("modelle", ergebnis))
+        im_hintergrund(aufgabe)
+
+    def vorladen(modell, trotzdem=False):
+        if not modell or (zustand["bereit"]["beschaeftigt"] and not trotzdem):
+            return
+
+        def aufgabe():
+            if modell_geladen(modell):
+                bereit_meldungen.put(("art", "bereit"))
+                return
+            bereit_meldungen.put(("art", "laedt"))
+            modell_vorladen(modell)
+            bereit_meldungen.put(("art", "bereit"))
+        im_hintergrund(aufgabe)
+
+    def nachsehen():
+        """Alle 10 Sekunden: läuft Ollama noch, ist das Modell noch geladen?"""
+        if not zustand["bereit"]["beschaeftigt"]:
+            modell = modell_wahl.get()
+
+            def aufgabe():
+                if not ollama_laeuft():
+                    bereit_meldungen.put(("art", "aus"))
+                elif modell:
+                    bereit_meldungen.put(("art", "bereit" if modell_geladen(modell)
+                                          else "schlaeft"))
+            im_hintergrund(aufgabe)
+        wurzel.after(10000, nachsehen)
+
+    def meldungen_abholen():
+        while True:
+            try:
+                art, wert = bereit_meldungen.get_nowait()
+            except queue.Empty:
+                break
+            if art == "art":
+                bereit_zeigen(wert)
+            elif art == "status":
+                status(wert, warnung=True)
+            elif art == "fehler":
+                bereit_zeigen("aus")
+                status(f"Ollama: {wert}", warnung=True)
+            elif art == "fertig":
+                zustand["bereit"]["beschaeftigt"] = max(0, zustand["bereit"]["beschaeftigt"] - 1)
+            elif art == "modelle":
+                modelle_aktualisieren()
+                if wert == "gestartet":
+                    status("Ollama wurde gestartet.")
+                if modell_wahl.get():
+                    vorladen(modell_wahl.get(), trotzdem=True)
+                else:
+                    bereit_zeigen("schlaeft")
+        wurzel.after(300, meldungen_abholen)
+
+    for teil in (bereit_rahmen, bereit_punkt, bereit_text):
+        teil.bind("<Button-1>", lambda _e: startklar())
+    modell_box.bind("<<ComboboxSelected>>",
+                    lambda _e: (modell_box.selection_clear(), vorladen(modell_wahl.get())))
 
     def kopieren(inhalt):
         if not inhalt.strip():
@@ -1795,7 +1985,7 @@ def main():
             ergebnisse.put(("abgebrochen", modell, None))
         except urllib.error.URLError:
             ergebnisse.put(("fehler", modell, "Ollama antwortet nicht. "
-                                              "Bitte die Ollama-App starten."))
+                                              "Ein Klick auf ↻ startet es."))
         except (RuntimeError, OSError, ValueError) as fehler:
             ergebnisse.put(("fehler", modell, str(fehler)))
 
@@ -1899,7 +2089,7 @@ def main():
                 entwurf_fertig.put(("abgebrochen", None))
             except urllib.error.URLError:
                 entwurf_fertig.put(("fehler", "Ollama antwortet nicht. "
-                                              "Bitte die Ollama-App starten."))
+                                              "Ein Klick auf ↻ startet es."))
             except (RuntimeError, OSError, ValueError) as fehler:
                 entwurf_fertig.put(("fehler", str(fehler)))
 
@@ -2023,7 +2213,10 @@ def main():
                                           "das lokale Modell einen Entwurf schreiben.")
 
     reiter_wechseln(0)
-    modelle_aktualisieren()
+    bereit_zeigen("aus")
+    startklar()  # Ollama bei Bedarf starten, Modelle holen, Standardmodell vorladen
+    wurzel.after(300, meldungen_abholen)
+    wurzel.after(10000, nachsehen)
     original.focus_set()
     wurzel.mainloop()
 
