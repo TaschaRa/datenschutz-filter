@@ -105,6 +105,45 @@ FIGUREN = {
 </g>
 <circle cx="98" cy="40" r="2.3" fill="#141414"/>''', 130, 100),
 
+    # Fuchs mit Aktenmappe: bringt den Lebenslauf (Reiter 3, leerer Lebenslauf)
+    "fuchs": _svg(f'''
+<g fill="#fff" {_STRICH}>
+  <path d="M70 88 Q102 92 104 64 Q105 50 94 46 Q99 66 78 76"/>
+  <path d="M94 46 Q105 50 104 61 Q99 52 94 46 Z" fill="#141414"/>
+  <path d="M44 92 Q38 64 52 54 H68 Q82 64 76 92 Z"/>
+  <path d="M50 92 H58 M62 92 H70" fill="none"/>
+  <path d="M44 30 L41 9 L57 22 Z"/>
+  <path d="M76 30 L79 9 L63 22 Z"/>
+  <path d="M45.5 24 L44 14.5 L51 21 Z" fill="#141414" stroke-width="1"/>
+  <path d="M74.5 24 L76 14.5 L69 21 Z" fill="#141414" stroke-width="1"/>
+  <path d="M39 30 Q40 19 60 19 Q80 19 81 30 Q80 44 60 55 Q40 44 39 30 Z"/>
+  <path d="M46 38 Q60 47 74 38" fill="none" stroke-width="1.8"/>
+  <path d="M57 50 H63 L60 53 Z" fill="#141414"/>
+  <path d="M55 66 V61 H67 V66" fill="none"/>
+  <rect x="45" y="66" width="32" height="21" rx="3"/>
+  <path d="M45 74 H77" fill="none"/>
+  <path d="M59 72 H63 V76 H59 Z" fill="#141414" stroke-width="1"/>
+</g>
+<circle cx="52" cy="33" r="2.6" fill="#141414"/>
+<circle cx="68" cy="33" r="2.6" fill="#141414"/>'''),
+
+    # Pinguin mit geschwärztem Namensschild: der pseudonymisierte Lebenslauf (Vorschau)
+    "pinguin": _svg(f'''
+<g {_STRICH}>
+  <path d="M36 56 Q24 66 31 80 Q38 72 40 62 Z" fill="#141414"/>
+  <path d="M84 56 Q96 66 89 80 Q82 72 80 62 Z" fill="#141414"/>
+  <ellipse cx="60" cy="57" rx="25" ry="34" fill="#141414"/>
+  <ellipse cx="60" cy="64" rx="17" ry="25" fill="#fff"/>
+  <path d="M46 37 Q60 26 74 37 Q75 48 60 51 Q45 48 46 37 Z" fill="#fff"/>
+  <path d="M56 43 H64 L60 48 Z" fill="#141414"/>
+  <path d="M48 91 Q52 95 57 91 M63 91 Q68 95 72 91" fill="none"/>
+  <path d="M53 51 L50 62 M67 51 L70 62" fill="none" stroke-width="1.8"/>
+  <rect x="43" y="62" width="34" height="19" rx="3" fill="#fff"/>
+  <rect x="48" y="68" width="24" height="7" rx="3.5" fill="#141414" stroke="none"/>
+</g>
+<circle cx="54" cy="39" r="2.4" fill="#141414"/>
+<circle cx="66" cy="39" r="2.4" fill="#141414"/>'''),
+
     # Eichhörnchen versteckt einen Brief
     "eichhoernchen": _svg(f'''
 <g {_STRICH}>

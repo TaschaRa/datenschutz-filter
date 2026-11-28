@@ -13,6 +13,8 @@ import datenschutz_filter
 from datenschutz_filter import (Abbruch, AbgebrochenFehler, abschnitte_bilden, antwort_pruefen,
                                 antwort_umwandeln, erfundene_namen,
                                 funde_pruefen, ersetzen, im_text_finden,
+                                lebenslauf_ersatz_setzen, lebenslauf_ersetzen,
+                                lebenslauf_filtern, lebenslauf_netz, word_text_saeubern,
                                 personen_zusammenfassen, sicherheitsnetz, wert_saeubern,
                                 zuordnung_bilden, zurueckuebersetzen,
                                 zurueckuebersetzen_stellen, zusatz_ersetzungen)
@@ -286,6 +288,63 @@ class TestAbschnitte(unittest.TestCase):
         self.assertEqual(schritte[-1][0], schritte[-1][1])
         self.assertIn("Jana Wiesner", [f["text"] for f in funde])
         self.assertIn("Tobias Wiesner", [f["text"] for f in funde])
+
+
+class TestLebenslauf(unittest.TestCase):
+    TEXT = ("Lebenslauf – Miriam Achterberg\nMiriam Achterberg\nKastanienallee 21, 50667 Köln\n"
+            "Telefon: 030 23125 461\nXing: www.xing.com/profile/Miriam_Achterberg\n"
+            "Geboren am 14.05.1987 in Bonn\n2006 – 2011: Studium BWL, Universität zu Köln\n"
+            "Referenzen\nDr. Henrik Vogt, Nordlicht Logistik GmbH, Tel. 030 23125 462\n"
+            "Sabine Lenz, Bergmann AG\nKöln, 20.11.2026\nMiriam")
+
+    def funde(self):
+        roh = [{"text": "Miriam Achterberg", "typ": "NAME", "rolle": "kandidat"},
+               {"text": "Kastanienallee 21, 50667 Köln", "typ": "ADRESSE", "rolle": "kandidat"},
+               {"text": "Köln", "typ": "ADRESSE", "rolle": "kandidat"},  # nur ein Ort: verwerfen
+               {"text": "030 23125 461", "typ": "TELEFON", "rolle": "kandidat"},
+               {"text": "Henrik Vogt", "typ": "NAME", "rolle": "referenz"},
+               {"text": "Sabine Lenz", "typ": "NAME", "rolle": "referenz"},
+               {"text": "030 23125 462", "typ": "TELEFON", "rolle": "referenz"}]
+        funde = lebenslauf_netz(self.TEXT, lebenslauf_filtern(funde_pruefen(self.TEXT, roh)))
+        personen_zusammenfassen(self.TEXT, funde)
+        return lebenslauf_ersatz_setzen(self.TEXT, funde)
+
+    def test_rolle_bleibt_erhalten(self):
+        funde = funde_pruefen(self.TEXT, [{"text": "Sabine Lenz", "typ": "NAME", "rolle": "referenz"}])
+        self.assertEqual(funde[0]["rolle"], "referenz")
+
+    def test_ort_allein_wird_verworfen(self):
+        self.assertNotIn("Köln", [f["text"] for f in self.funde()])
+
+    def test_netz_findet_link_und_geburtsdatum(self):
+        texte = {f["text"]: f["typ"] for f in self.funde()}
+        self.assertEqual(texte["www.xing.com/profile/Miriam_Achterberg"], "ONLINE")
+        self.assertEqual(texte["14.05.1987"], "GEBURTSDATUM")
+
+    def test_sprechender_ersatz(self):
+        ersatz = {f["text"]: f["ersatz"] for f in self.funde()}
+        self.assertEqual(ersatz["Miriam Achterberg"], "Kandidat/in")
+        self.assertEqual(ersatz["Henrik Vogt"], "Referenz 1")
+        self.assertEqual(ersatz["Sabine Lenz"], "Referenz 2")
+        self.assertEqual(ersatz["14.05.1987"], "Jahrgang 1987")
+        self.assertEqual(ersatz["Kastanienallee 21, 50667 Köln"], "Anschrift auf Anfrage")
+
+    def test_ergebnis_ohne_personendaten_mit_stationen(self):
+        neu, stellen = lebenslauf_ersetzen(self.TEXT, self.funde())
+        for weg in ("Miriam", "Achterberg", "Kastanienallee", "030 23125", "xing", "14.05.1987",
+                    "Henrik", "Vogt", "Sabine", "Lenz"):
+            self.assertNotIn(weg, neu)
+        for bleibt in ("Universität zu Köln", "Nordlicht Logistik GmbH", "Bergmann AG",
+                       "Köln, 20.11.2026", "2006 – 2011"):
+            self.assertIn(bleibt, neu)
+        self.assertIn("Jahrgang 1987 in Bonn", neu)
+        self.assertIn("Lebenslauf – Kandidat/in", neu)
+        self.assertTrue(neu.endswith("Kandidat/in"))  # Vorname allein in der Unterschrift
+        self.assertTrue(all(neu[a:b] for a, b in stellen))
+
+    def test_word_text_saeubern(self):
+        roh = "Zelle 1\r\x07Zelle 2\r\x07\r\x07Zeile\x0bUmbruch\x0cSeite\x1eWort\xa0Ende"
+        self.assertEqual(word_text_saeubern(roh), "Zelle 1\nZelle 2\n\nZeile\nUmbruch\nSeite-Wort Ende")
 
 
 class TestStartklar(unittest.TestCase):

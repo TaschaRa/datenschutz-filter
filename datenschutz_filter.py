@@ -7,6 +7,7 @@ und wird nirgends gespeichert.
 Start:  python datenschutz_filter.py
 """
 
+import contextlib
 import ctypes
 import http.client
 import io
@@ -15,13 +16,16 @@ import math
 import os
 import queue
 import re
+import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
+import uuid
 from ctypes import wintypes
 
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -95,17 +99,25 @@ def im_text_finden(text, wert):
     return treffer.group(0) if treffer else None
 
 
-def antwort_umwandeln(antwort):
-    """Wandelt {"namen": [...], ...} in eine Liste [{"text", "typ"}] um."""
+def antwort_umwandeln(antwort, felder=None):
+    """Wandelt {"namen": [...], ...} in eine Liste [{"text", "typ"}] um.
+
+    Felder für Lebensläufe haben zusätzlich eine Rolle (z. B. Kandidat oder Referenz).
+    """
     funde = []
     if not isinstance(antwort, dict):
         return funde
-    for feld, (typ, _) in FELDER.items():
+    for feld, angaben in (felder or FELDER).items():
+        typ = angaben[0]
+        rolle = angaben[2] if len(angaben) > 2 else None
         werte = antwort.get(feld) or []
         if isinstance(werte, str):
             werte = [werte]
         for wert in werte if isinstance(werte, list) else []:
-            funde.append({"text": str(wert), "typ": typ})
+            fund = {"text": str(wert), "typ": typ}
+            if rolle:
+                fund["rolle"] = rolle
+            funde.append(fund)
     return funde
 
 
@@ -139,7 +151,10 @@ def funde_pruefen(text, roh_funde):
         if not echt or echt in gesehen:
             continue
         gesehen.add(echt)
-        ergebnis.append({"text": echt, "typ": typ, "quelle": "Modell", "aktiv": True})
+        neu = {"text": echt, "typ": typ, "quelle": "Modell", "aktiv": True}
+        if fund.get("rolle"):
+            neu["rolle"] = fund["rolle"]
+        ergebnis.append(neu)
     return ergebnis
 
 
@@ -534,10 +549,11 @@ def abschnitte_bilden(text, hoechstens=ABSCHNITT_ZEICHEN):
     return abschnitte
 
 
-def personendaten_finden(modell, text, abbruch=None, fortschritt=None):
+def personendaten_finden(modell, text, abbruch=None, fortschritt=None, art=None):
     """Fragt das Modell nach Personendaten; lange Texte Abschnitt für Abschnitt.
 
     fortschritt(nummer, anzahl) wird vor jedem Abschnitt aufgerufen.
+    art: None für Mails, sonst (Anweisung, Schema, Felder), z. B. ART_LEBENSLAUF.
     """
     abschnitte = abschnitte_bilden(text)
     funde = []
@@ -546,19 +562,23 @@ def personendaten_finden(modell, text, abbruch=None, fortschritt=None):
             raise AbgebrochenFehler()
         if fortschritt:
             fortschritt(nummer, len(abschnitte))
-        funde += _abschnitt_pruefen(modell, abschnitt, abbruch)
+        if art is None:
+            funde += _abschnitt_pruefen(modell, abschnitt, abbruch)
+        else:
+            funde += _abschnitt_pruefen(modell, abschnitt, abbruch, art)
     return funde
 
 
-def _abschnitt_pruefen(modell, text, abbruch=None):
+def _abschnitt_pruefen(modell, text, abbruch=None, art=None):
     """Fragt das Modell nach Personendaten, Antwort im festen JSON-Format."""
+    anweisung, schema, felder = art or (ANWEISUNG, SCHEMA, FELDER)
     daten = {
         "model": modell,
         "messages": [
-            {"role": "system", "content": ANWEISUNG},
+            {"role": "system", "content": anweisung},
             {"role": "user", "content": text},
         ],
-        "format": SCHEMA,
+        "format": schema,
         "stream": False,
         "think": False,
         # Temperatur 0: gleichbleibende Antworten; Obergrenze gegen Endlosantworten
@@ -575,7 +595,7 @@ def _abschnitt_pruefen(modell, text, abbruch=None):
             raise RuntimeError(f"Ollama meldet einen Fehler: {meldung}") from fehler
     inhalt = antwort.get("message", {}).get("content", "")
     try:
-        return antwort_umwandeln(json.loads(inhalt))
+        return antwort_umwandeln(json.loads(inhalt), felder)
     except json.JSONDecodeError as fehler:
         raise RuntimeError("Das Modell hat kein gültiges JSON geliefert. "
                            "Bitte noch einmal versuchen.") from fehler
@@ -594,6 +614,173 @@ def andere_modelle_entladen(modell):
                 _anfrage("/api/generate", {"model": name, "keep_alive": 0}, timeout=30)
     except (OSError, ValueError):
         pass
+
+
+# --------------------------------------------------------------------------
+# Lebenslauf lesen: Word öffnet PDF, DOCX und DOC unsichtbar und liefert den Text
+# --------------------------------------------------------------------------
+
+# PowerShell-Skript (Word über COM, ohne Zusatzpakete). Startet ein eigenes, unsichtbares
+# Word, öffnet die Datei nur zum Lesen und beendet nur dieses eigene Word wieder.
+_WORD_LESEN = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+# Word-Befehle mit Referenz-Parametern (Open, Close, Quit) über InvokeMember aufrufen
+function Rufe($obj, $name, [object[]]$werte) {
+  [System.__ComObject].InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $obj, $werte)
+}
+$pfad = '<<PFAD>>'
+$vorher = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$word = New-Object -ComObject Word.Application
+$eigenes = @(Get-Process WINWORD -ErrorAction SilentlyContinue |
+             Where-Object { $vorher -notcontains $_.Id } | ForEach-Object { $_.Id })
+[Console]::Out.WriteLine('PID ' + ($eigenes -join ','))
+[Console]::Out.Flush()
+$doc = $null
+try {
+  $word.Visible = $false
+  $word.DisplayAlerts = 0
+  $m = [Type]::Missing
+  # Kennwort-Platzhalter: geschützte Dateien melden einen Fehler, statt nachzufragen
+  $doc = Rufe $word.Documents 'Open' @($pfad, $false, $true, $false, 'kein-kennwort', $m, $m,
+                                       $m, $m, $m, $m, $false)
+  $teile = New-Object System.Collections.Generic.List[string]
+  foreach ($story in $doc.StoryRanges) {
+    $s = $story
+    while ($s) { $teile.Add([string]$s.Text); $s = $s.NextStoryRange }
+  }
+  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $true; teile = $teile.ToArray() } -Compress))
+} catch {
+  [Console]::Out.WriteLine('JSON ' + (ConvertTo-Json @{ ok = $false; fehler = $_.Exception.Message } -Compress))
+} finally {
+  if ($doc) { try { Rufe $doc 'Close' @(0) | Out-Null } catch {} }
+  if ($eigenes.Count) { try { Rufe $word 'Quit' @(0) | Out-Null } catch {} }
+  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word)
+}
+"""
+
+LEBENSLAUF_ENDUNGEN = (".pdf", ".docx", ".doc", ".rtf", ".odt")
+
+
+def word_vorhanden():
+    """True, wenn Microsoft Word installiert ist."""
+    import winreg
+    for wurzel in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(wurzel, r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                                        r"\App Paths\Winword.exe"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def word_text_saeubern(text):
+    """Word-Steuerzeichen (Tabellenzellen, Umbrüche, Seitenwechsel) in normale Zeilen."""
+    text = text.replace("\r\x07", "\n").replace("\x07", "\n")
+    text = text.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
+    text = text.replace("\x1e", "-").replace("\x1f", "").replace("\xa0", " ")
+    text = re.sub(r"[\x00-\x08\x0e-\x1d]", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+@contextlib.contextmanager
+def _pdf_hinweis_aus(aktiv):
+    """Schaltet Words Hinweis „Word konvertiert jetzt Ihre PDF-Datei …“ nur für die Dauer
+    des Lesens ab (im eigenen Benutzerkonto) und stellt den alten Wert immer wieder her."""
+    if not aktiv:
+        yield
+        return
+    import winreg
+    schluessel = r"Software\Microsoft\Office\16.0\Word\Options"
+    name = "DisableConvertPdfWarning"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, schluessel) as k:
+        try:
+            alt = winreg.QueryValueEx(k, name)
+        except FileNotFoundError:
+            alt = None
+        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 1)
+    try:
+        yield
+    finally:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, schluessel) as k:
+            if alt is None:
+                try:
+                    winreg.DeleteValue(k, name)
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(k, name, 0, alt[1], alt[0])
+
+
+def _powershell(skript, timeout):
+    """Führt ein PowerShell-Skript aus. Rückgabe: (Ausgabe, eigene Word-Prozessnummern)."""
+    import base64
+    befehl = base64.b64encode(skript.encode("utf-16-le")).decode("ascii")
+    prozess = subprocess.Popen(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", befehl],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        ausgabe, _ = prozess.communicate(timeout=timeout)
+        zeitueberschreitung = False
+    except subprocess.TimeoutExpired:
+        prozess.kill()
+        ausgabe, _ = prozess.communicate()
+        zeitueberschreitung = True
+    ausgabe = ausgabe.decode("utf-8", "replace")
+    pids = []
+    for zeile in ausgabe.splitlines():
+        if zeile.startswith("PID "):
+            pids = [int(p) for p in zeile[4:].split(",") if p.strip().isdigit()]
+    if zeitueberschreitung:
+        for pid in pids:  # nur das eigene, unsichtbare Word beenden
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        raise RuntimeError("Word hat nicht rechtzeitig geantwortet. Bitte noch einmal versuchen.")
+    return ausgabe
+
+
+def lebenslauf_lesen(pfad, timeout=180):
+    """Liest den Text eines Lebenslaufs (PDF, DOCX, DOC …) über Word.
+
+    Kopf- und Fußzeilen sowie Textfelder sind dabei (dort stehen oft die Kontaktdaten).
+    """
+    if not os.path.isfile(pfad):
+        raise RuntimeError("Die Datei wurde nicht gefunden.")
+    if not word_vorhanden():
+        raise RuntimeError("Für Lebensläufe wird Microsoft Word benötigt. "
+                           "Word ist auf diesem Rechner nicht installiert.")
+    # Word öffnet nie das Original, sondern eine Kopie mit zufälligem Namen: Das Original
+    # bleibt unberührt, und Word bezieht keine frühere Panne („schwerwiegender Fehler beim
+    # letzten Öffnen“) auf die Datei. Die Kopie wird danach gelöscht.
+    ordner = tempfile.mkdtemp(prefix="dsf_")
+    kopie = os.path.join(ordner, f"{uuid.uuid4().hex}{os.path.splitext(pfad)[1].lower()}")
+    try:
+        shutil.copyfile(pfad, kopie)
+        with _pdf_hinweis_aus(kopie.endswith(".pdf")):
+            skript = _WORD_LESEN.replace("<<PFAD>>", kopie.replace("'", "''"))
+            ausgabe = _powershell(skript, timeout)
+    finally:
+        shutil.rmtree(ordner, ignore_errors=True)
+    zeile = next((z for z in ausgabe.splitlines() if z.startswith("JSON ")), None)
+    if not zeile:
+        raise RuntimeError("Word hat keine Antwort geliefert.")
+    daten = json.loads(zeile[5:])
+    if not daten.get("ok"):
+        meldung = str(daten.get("fehler", ""))
+        if "kennwort" in meldung.lower() or "password" in meldung.lower():
+            raise RuntimeError("Die Datei ist kennwortgeschützt und kann nicht gelesen werden.")
+        raise RuntimeError(f"Word konnte die Datei nicht öffnen: {meldung}")
+    teile = daten.get("teile") or []
+    if isinstance(teile, str):
+        teile = [teile]
+    text = word_text_saeubern("\n\n".join(t for t in teile if t and t.strip()))
+    if len(re.sub(r"\W", "", text)) < 20:
+        raise RuntimeError("In der Datei wurde kein Text gefunden – vermutlich ein "
+                           "eingescannter Lebenslauf (nur Bild). Das geht leider nicht.")
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -794,6 +981,162 @@ def durchlauf(modell, text, abbruch=None, fortschritt=None):
         modell, lambda: personendaten_finden(modell, text, abbruch, fortschritt))
     vom_modell = funde_pruefen(text, roh)
     funde = sicherheitsnetz(text, vom_modell)
+    return {"funde": funde, "roh_anzahl": len(roh), "modell_anzahl": len(vom_modell),
+            "netz_anzahl": len(funde) - len(vom_modell), "text": text,
+            "abschnitte": len(abschnitte_bilden(text)), **messung}
+
+
+# --------------------------------------------------------------------------
+# Lebensläufe: nur die Angaben zur Person ersetzen, Stationen und Ausbildung bleiben
+# --------------------------------------------------------------------------
+
+# Feld: (Art, Beschreibung für das Modell, Rolle)
+FELDER_LEBENSLAUF = {
+    "kandidat_name": ("NAME", "Vor- und Nachname der Person, der der Lebenslauf gehört",
+                      "kandidat"),
+    "anschrift": ("ADRESSE", "Wohnanschrift dieser Person: Straße mit Hausnummer, "
+                             "Postleitzahl mit Ort", "kandidat"),
+    "telefon": ("TELEFON", "Telefon- und Handynummern dieser Person", "kandidat"),
+    "geburtsdatum": ("GEBURTSDATUM", "Geburtsdatum dieser Person", "kandidat"),
+    "email": ("EMAIL", "E-Mail-Adressen dieser Person", "kandidat"),
+    "profil_links": ("ONLINE", "LinkedIn-, Xing- und andere Profil- oder Webseiten-Links "
+                               "dieser Person", "kandidat"),
+    "referenz_namen": ("NAME", "Namen von Referenzpersonen, Ansprechpartnern oder "
+                               "Vorgesetzten, ohne Titel wie Dr.", "referenz"),
+    "referenz_telefon": ("TELEFON", "Telefonnummern von Referenzpersonen", "referenz"),
+}
+
+ANWEISUNG_LEBENSLAUF = (
+    "Der Text ist ein Lebenslauf. Finde die persönlichen Angaben und trage jede Angabe "
+    "wörtlich und ohne Zusatzwörter in das passende Feld ein:\n"
+    + "\n".join(f"- {feld}: {angaben[1]}" for feld, angaben in FELDER_LEBENSLAUF.items())
+    + "\nNicht eintragen: Firmen und Arbeitgeber, Schulen, Hochschulen, Abschlüsse, Berufs- "
+      "und Positionsbezeichnungen, Zeiträume und Jahreszahlen von Stationen, Orte von "
+      "Arbeitgebern oder Schulen, Kenntnisse. Leere Felder bleiben []. Antworte nur mit JSON."
+)
+
+SCHEMA_LEBENSLAUF = {
+    "type": "object",
+    "properties": {feld: {"type": "array", "items": {"type": "string"}}
+                   for feld in FELDER_LEBENSLAUF},
+    "required": list(FELDER_LEBENSLAUF),
+}
+
+ART_LEBENSLAUF = (ANWEISUNG_LEBENSLAUF, SCHEMA_LEBENSLAUF, FELDER_LEBENSLAUF)
+
+LINK_MUSTER = re.compile(r"(?:https?://|www\.)[^\s<>\"']+"
+                         r"|\b(?:linkedin\.com|xing\.com)/[^\s<>\"']+", re.IGNORECASE)
+GEBURT_VORSATZ = re.compile(r"\b(?:geb(?:oren|\.)?\s*am|geb\.)\s*$", re.IGNORECASE)
+GEBURT_MUSTER = re.compile(r"\b(?:geb(?:oren|\.)?(?:\s+am)?|Geburtsdatum)\s*:?\s*"
+                           r"(\d{1,2}\.\s?\d{1,2}\.\s?(?:19|20)\d{2})", re.IGNORECASE)
+
+# Sprechender Ersatz je Art (Namen und Geburtsdatum werden eigens behandelt)
+ERSATZ_LEBENSLAUF = {"ADRESSE": "Anschrift auf Anfrage", "TELEFON": "auf Anfrage",
+                     "EMAIL": "auf Anfrage", "ONLINE": "auf Anfrage", "BANK": "auf Anfrage",
+                     "KENNNUMMER": "auf Anfrage"}
+
+
+def lebenslauf_filtern(funde):
+    """Verwirft Funde, die Stationen beschädigen würden: eine „Anschrift“ ohne Hausnummer
+    oder Postleitzahl ist meist nur ein Ort (z. B. „Köln“ steht auch bei der Universität)."""
+    return [f for f in funde if f["typ"] != "ADRESSE" or re.search(r"\d", f["text"])]
+
+
+def lebenslauf_netz(text, funde):
+    """Sicherheitsnetz für Lebensläufe: E-Mail, @-Namen, IP, IBAN, Links, Geburtsdatum."""
+    funde = sicherheitsnetz(text, funde)
+    for treffer in LINK_MUSTER.finditer(text):
+        wert = treffer.group(0).rstrip(".,;:)")
+        if any(wert in f["text"] for f in funde):
+            continue
+        teil = next((f for f in funde if f["typ"] == "ONLINE" and f["text"] in wert), None)
+        if teil:
+            teil["text"] = wert
+        else:
+            funde.append({"text": wert, "typ": "ONLINE", "rolle": "kandidat",
+                          "quelle": "Sicherheitsnetz", "aktiv": True})
+    for treffer in GEBURT_MUSTER.finditer(text):
+        wert = treffer.group(1)
+        if not any(wert in f["text"] for f in funde):
+            funde.append({"text": wert, "typ": "GEBURTSDATUM", "rolle": "kandidat",
+                          "quelle": "Sicherheitsnetz", "aktiv": True})
+    return funde
+
+
+def lebenslauf_ersatz_setzen(text, funde):
+    """Setzt in jedem aktiven Fund den sprechenden Ersatz (Feld „ersatz“).
+
+    Vorher personen_zusammenfassen() aufrufen, damit Vor- oder Nachname allein
+    denselben Ersatz bekommen wie die ganze Person.
+    """
+    def stelle(fund):
+        position = text.find(fund["text"])
+        return position if position >= 0 else len(text)
+
+    for fund in funde:
+        fund["ersatz"] = ""
+    aktiv = [f for f in funde if f.get("aktiv", True)]
+    referenzen = sorted((f for f in aktiv if f["typ"] == "NAME" and f.get("rolle") == "referenz"
+                         and not f.get("gehoert_zu")), key=stelle)
+    for nummer, fund in enumerate(referenzen, 1):
+        fund["ersatz"] = f"Referenz {nummer}"
+    for fund in aktiv:
+        if fund["ersatz"] or fund.get("gehoert_zu"):
+            continue
+        if fund["typ"] == "NAME":
+            fund["ersatz"] = ("Name auf Anfrage" if fund.get("quelle") == "Teilname"
+                              else "Kandidat/in")
+        elif fund["typ"] == "GEBURTSDATUM":
+            jahr = re.search(r"(?:19|20)\d{2}", fund["text"])
+            fund["ersatz"] = f"Jahrgang {jahr.group(0)}" if jahr else "Geburtsdatum auf Anfrage"
+        else:
+            fund["ersatz"] = ERSATZ_LEBENSLAUF.get(fund["typ"], "auf Anfrage")
+    nach_text = {f["text"]: f for f in aktiv}
+    for fund in aktiv:
+        if fund.get("gehoert_zu") in nach_text:
+            fund["ersatz"] = nach_text[fund["gehoert_zu"]]["ersatz"]
+    return funde
+
+
+def lebenslauf_ersetzen(text, funde):
+    """Ersetzt alle aktiven Funde (und ihre Kurzformen) durch ihren Ersatz.
+
+    Nur ganze Wörter, längere Angaben zuerst. Rückgabe: (Text, [(Anfang, Ende)] des Ersatzes).
+    """
+    eintraege, geburt = {}, set()
+    for fund in funde:
+        if not fund.get("aktiv", True) or not fund.get("ersatz"):
+            continue
+        eintraege.setdefault(fund["text"], fund["ersatz"])
+        if fund["typ"] == "GEBURTSDATUM":
+            geburt.add(fund["text"])
+        for alias in fund.get("aliase", []):
+            eintraege.setdefault(alias, fund["ersatz"])
+    if not eintraege:
+        return text, []
+    muster = "|".join(_als_wort(s) for s in sorted(eintraege, key=len, reverse=True))
+    teile, stellen, alt, laenge = [], [], 0, 0
+    for treffer in re.finditer(muster, text):
+        davor = text[alt:treffer.start()]
+        ersatz = eintraege[treffer.group(0)]
+        if treffer.group(0) in geburt:  # „geboren am 14.05.1987“ → „Jahrgang 1987“
+            vorsatz = GEBURT_VORSATZ.search(davor)
+            if vorsatz:
+                davor = davor[:vorsatz.start()]
+        teile += [davor, ersatz]
+        stellen.append((laenge + len(davor), laenge + len(davor) + len(ersatz)))
+        laenge += len(davor) + len(ersatz)
+        alt = treffer.end()
+    teile.append(text[alt:])
+    return "".join(teile), stellen
+
+
+def lebenslauf_durchlauf(modell, text, abbruch=None, fortschritt=None):
+    """Wie durchlauf(), aber mit der Anweisung für Lebensläufe."""
+    roh, messung = mit_messung(modell, lambda: personendaten_finden(
+        modell, text, abbruch, fortschritt, art=ART_LEBENSLAUF))
+    vom_modell = lebenslauf_filtern(funde_pruefen(text, roh))
+    funde = lebenslauf_netz(text, [dict(f) for f in vom_modell])
     return {"funde": funde, "roh_anzahl": len(roh), "modell_anzahl": len(vom_modell),
             "netz_anzahl": len(funde) - len(vom_modell), "text": text,
             "abschnitte": len(abschnitte_bilden(text)), **messung}
@@ -1567,11 +1910,12 @@ def main():
     flaeche.pack(fill="both", expand=True)
     seite1 = tk.Frame(flaeche, bg=HINTERGRUND)
     seite2 = tk.Frame(flaeche, bg=HINTERGRUND)
+    seite3 = tk.Frame(flaeche, bg=HINTERGRUND)
 
     reiterknoepfe = []
 
     def reiter_wechseln(nummer):
-        for i, (seite, knopf) in enumerate(zip((seite1, seite2), reiterknoepfe)):
+        for i, (seite, knopf) in enumerate(zip((seite1, seite2, seite3), reiterknoepfe)):
             if i == nummer:
                 seite.pack(fill="both", expand=True, pady=(px(6), 0))
                 knopf.art_setzen("reiter_an")
@@ -1579,7 +1923,7 @@ def main():
                 seite.pack_forget()
                 knopf.art_setzen("reiter")
 
-    for nummer, titel in enumerate(("1  Bereinigen", "2  Zurückübersetzen")):
+    for nummer, titel in enumerate(("1  Bereinigen", "2  Zurückübersetzen", "3  Lebenslauf")):
         k = PillKnopf(reiterzeile, titel, lambda n=nummer: reiter_wechseln(n), art="reiter")
         k.pack(side="left", padx=(0, px(2)))
         reiterknoepfe.append(k)
@@ -1734,6 +2078,81 @@ def main():
     PillKnopf(zeile2_rechts, "Kopieren", lambda: kopieren(text_lesen(echt))).pack(side="left")
     hinweis2 = beschriftung(zeile2_rechts, "", leise=True)
     hinweis2.pack(side="left", padx=px(10))
+
+    # ===== Seite 3: Lebenslauf pseudonymisieren =====
+    LV_ARTEN = {"Name (Kandidat/in)": ("NAME", "kandidat"), "Name (Referenz)": ("NAME", "referenz"),
+                "Anschrift": ("ADRESSE", "kandidat"), "Telefon": ("TELEFON", None),
+                "E-Mail": ("EMAIL", None), "Profil-Link": ("ONLINE", None),
+                "Geburtsdatum": ("GEBURTSDATUM", "kandidat")}
+    zustand["lv"] = {"text": None, "funde": [], "datei": None, "laeuft": False}
+    word_da = word_vorhanden()
+
+    seite3.columnconfigure(0, weight=1, uniform="spalte")
+    seite3.columnconfigure(1, weight=1, uniform="spalte")
+    seite3.rowconfigure(1, weight=1)
+
+    kopf_lv = tk.Frame(seite3, bg=HINTERGRUND)
+    kopf_lv.grid(row=0, column=0, sticky="ew", pady=(0, px(6)), padx=(0, px(18)))
+    beschriftung(kopf_lv, "Lebenslauf", fett=True).pack(side="left")
+    lv_datei = beschriftung(kopf_lv, "", leise=True)
+    lv_datei.pack(side="left", padx=(px(8), 0))
+    karte_lv, lv_text = textfeld(seite3, nur_lesen=True)
+    karte_lv.grid(row=1, column=0, sticky="nsew", padx=(0, px(18)))
+    lv_text.tag_configure("fund", background=MARKIERT)
+
+    zeile_lv = tk.Frame(seite3, bg=HINTERGRUND)
+    zeile_lv.grid(row=2, column=0, sticky="ew", pady=(px(12), 0), padx=(0, px(18)))
+    knopf_lv = PillKnopf(zeile_lv, "Lebenslauf öffnen", lambda: lv_oeffnen(), art="haupt")
+    knopf_lv.pack(side="left", padx=(0, px(6)))
+    beschriftung(zeile_lv, "PDF oder Word · das Original bleibt unverändert" if word_da else
+                 "Für Lebensläufe wird Microsoft Word benötigt.",
+                 leise=True).pack(side="left")
+    if not word_da:
+        knopf_lv.configure(state="disabled")
+
+    rechte3 = tk.Frame(seite3, bg=HINTERGRUND)
+    rechte3.grid(row=0, column=1, rowspan=3, sticky="nsew")
+    rechte3.columnconfigure(0, weight=1)
+    rechte3.rowconfigure(1, weight=1)
+    rechte3.rowconfigure(4, weight=1)
+
+    kopf_lv_funde = tk.Frame(rechte3, bg=HINTERGRUND)
+    kopf_lv_funde.grid(row=0, column=0, sticky="ew", pady=(0, px(6)))
+    beschriftung(kopf_lv_funde, "Angaben zur Person", fett=True).pack(side="left")
+    lv_funde_info = beschriftung(kopf_lv_funde, "  Stationen und Ausbildung bleiben stehen",
+                                 leise=True)
+    lv_funde_info.pack(side="left")
+
+    karte_lv_liste = Karte(rechte3, polster=8)
+    karte_lv_liste.grid(row=1, column=0, sticky="nsew")
+    lv_liste = ttk.Treeview(karte_lv_liste.inhalt, columns=("an", "art", "angabe", "ersatz"),
+                            show="headings", selectmode="browse", height=5)
+    for spalte, titel, b, dehnen in (("an", "", 36, False), ("art", "ART", 140, False),
+                                     ("angabe", "ANGABE", 220, True),
+                                     ("ersatz", "WIRD ZU", 170, False)):
+        lv_liste.heading(spalte, text=titel, anchor="w")
+        lv_liste.column(spalte, width=px(b), stretch=dehnen, anchor="w")
+    lv_liste.pack(fill="both", expand=True)
+
+    zeile_lv_hand = tk.Frame(rechte3, bg=HINTERGRUND)
+    zeile_lv_hand.grid(row=2, column=0, sticky="ew", pady=(px(8), 0))
+    beschriftung(zeile_lv_hand, "Fehlt etwas? Links markieren, Art wählen:",
+                 leise=True).pack(side="left")
+    lv_art_wahl = tk.StringVar(value="Name (Kandidat/in)")
+    ttk.Combobox(zeile_lv_hand, textvariable=lv_art_wahl, state="readonly", width=17,
+                 values=list(LV_ARTEN), font=SCHRIFT).pack(side="left", padx=px(6))
+    PillKnopf(zeile_lv_hand, "Hinzufügen", lambda: lv_hinzufuegen(),
+              klein=True).pack(side="left")
+
+    beschriftung(rechte3, "Vorschau (pseudonymisiert)", fett=True).grid(
+        row=3, column=0, sticky="w", pady=(px(14), px(6)))
+    karte_lv_vorschau, lv_vorschau = textfeld(rechte3, nur_lesen=True)
+    karte_lv_vorschau.grid(row=4, column=0, sticky="nsew")
+    lv_vorschau.tag_configure("ersatz", background=MARKIERT)
+    lv_hinweis = beschriftung(rechte3, "Speichern als Word und PDF folgt im nächsten Schritt. "
+                                       "Bitte gegenlesen: Kleine Modelle übersehen Angaben.",
+                              leise=True)
+    lv_hinweis.grid(row=5, column=0, sticky="w", pady=(px(12), 0))
 
     # ---------- Abläufe ----------
     def modelle_aktualisieren():
@@ -1909,7 +2328,7 @@ def main():
             feld.delete(erster, letzter)
         return "break"
 
-    for feld in (original, sauber, antwort, echt):
+    for feld in (original, sauber, antwort, echt, lv_text, lv_vorschau):
         feld.bind("<<Copy>>", lambda _e, f=feld: auswahl_kopieren(f))
         feld.bind("<<Cut>>", lambda _e, f=feld: auswahl_kopieren(f, ausschneiden=True))
 
@@ -2114,6 +2533,7 @@ def main():
         zustand["abschnitt"] = None
         knopf_bereinigen.configure(text="Abbrechen")
         knopf_entwurf.configure(state="disabled")
+        knopf_lv.configure(state="disabled")
         threading.Thread(target=arbeiten, args=(modell, inhalt, abbruch), daemon=True).start()
         uhr(modell)
 
@@ -2149,6 +2569,7 @@ def main():
         zustand["laeuft"] = False
         knopf_bereinigen.configure(state="normal", text="Bereinigen")
         knopf_entwurf.configure(state="normal")
+        knopf_lv.configure(state="normal" if word_da else "disabled")
         if art == "abgebrochen" or zustand["abbruch"].abgebrochen:
             status("Abgebrochen. Es wurde nichts geändert.")
             return
@@ -2224,6 +2645,7 @@ def main():
         hinweis2.configure(text="", fg=LEISE)
         knopf_entwurf.configure(text="Abbrechen")
         knopf_bereinigen.configure(state="disabled")
+        knopf_lv.configure(state="disabled")
         stuecke = queue.Queue()
 
         def schreiben():
@@ -2265,6 +2687,7 @@ def main():
         zustand["laeuft"] = False
         knopf_entwurf.configure(state="normal", text="Antwort lokal entwerfen")
         knopf_bereinigen.configure(state="normal")
+        knopf_lv.configure(state="normal" if word_da else "disabled")
         if art == "abgebrochen" or zustand["abbruch"].abgebrochen:
             text_setzen(antwort, "")
             status("Entwurf abgebrochen.")
@@ -2354,6 +2777,188 @@ def main():
         else:
             hinweis2.configure(text=f"{anzahl} Platzhalter ersetzt{mail}", fg=LEISE)
 
+    # ---------- Reiter 3: Lebenslauf ----------
+    lv_meldungen = queue.Queue()
+
+    def lv_art_anzeige(fund):
+        if fund["typ"] == "NAME":
+            if fund.get("quelle") == "Teilname":
+                return "Name (Teil)"
+            return "Name (Referenz)" if fund.get("rolle") == "referenz" else "Name (Kandidat/in)"
+        return {"ONLINE": "Profil-Link", "ADRESSE": "Anschrift"}.get(fund["typ"], TYPEN[fund["typ"]])
+
+    def lv_neu_berechnen():
+        lv = zustand["lv"]
+        text = lv["text"] or ""
+        personen_zusammenfassen(text, lv["funde"])
+        lebenslauf_ersatz_setzen(text, lv["funde"])
+        lv_liste.delete(*lv_liste.get_children())
+        for nummer, fund in enumerate(lv["funde"]):
+            angabe = fund["text"].replace("\n", " ")
+            if fund.get("aliase"):
+                angabe += "   (auch: " + ", ".join(fund["aliase"]) + ")"
+            if fund.get("gehoert_zu"):
+                angabe += f"   (gehört zu {fund['gehoert_zu']})"
+            if fund.get("quelle") in ("von Hand", "Sicherheitsnetz"):
+                angabe += f"   ({fund['quelle']})"
+            lv_liste.insert("", "end", iid=str(nummer), values=(
+                "☑" if fund.get("aktiv", True) else "☐", lv_art_anzeige(fund), angabe,
+                fund.get("ersatz") or "–"))
+        neu, stellen = lebenslauf_ersetzen(text, lv["funde"])
+        text_setzen(lv_vorschau, neu)
+        for anfang, ende in stellen:
+            lv_vorschau.tag_add("ersatz", f"1.0+{anfang}c", f"1.0+{ende}c")
+        lv_text.tag_remove("fund", "1.0", "end")
+        for fund in lv["funde"]:
+            if not fund.get("aktiv", True):
+                continue
+            muster = "|".join(_als_wort(s) for s in [fund["text"], *fund.get("aliase", [])])
+            for treffer in re.finditer(muster, text):
+                lv_text.tag_add("fund", f"1.0+{treffer.start()}c", f"1.0+{treffer.end()}c")
+        aktiv = sum(1 for f in lv["funde"] if f.get("aktiv", True))
+        lv_funde_info.configure(text=f"  {aktiv} von {len(lv['funde'])} aktiv · Klick auf ☑ "
+                                     "wählt ab · Stationen und Ausbildung bleiben stehen")
+
+    def lv_umschalten(ereignis):
+        zeile = lv_liste.identify_row(ereignis.y)
+        if zeile and lv_liste.identify_column(ereignis.x) == "#1":
+            fund = zustand["lv"]["funde"][int(zeile)]
+            fund["aktiv"] = not fund.get("aktiv", True)
+            lv_neu_berechnen()
+            lv_liste.selection_set(zeile)
+
+    def lv_umschalten_taste(_ereignis):
+        auswahl = lv_liste.selection()
+        if auswahl:
+            fund = zustand["lv"]["funde"][int(auswahl[0])]
+            fund["aktiv"] = not fund.get("aktiv", True)
+            lv_neu_berechnen()
+            lv_liste.selection_set(auswahl[0])
+        return "break"
+
+    lv_liste.bind("<Button-1>", lv_umschalten)
+    lv_liste.bind("<space>", lv_umschalten_taste)
+
+    def lv_hinzufuegen():
+        if not zustand["lv"]["text"]:
+            status("Bitte zuerst einen Lebenslauf öffnen.", warnung=True)
+            return
+        try:
+            wert = lv_text.get("sel.first", "sel.last").strip()
+        except tk.TclError:
+            status("Bitte zuerst links im Lebenslauf die fehlende Angabe markieren.", warnung=True)
+            return
+        if len(wert) < 2:
+            status("Die Markierung ist zu kurz.", warnung=True)
+            return
+        typ, rolle = LV_ARTEN[lv_art_wahl.get()]
+        for fund in zustand["lv"]["funde"]:
+            if fund["text"] == wert:
+                fund.update(aktiv=True, typ=typ)
+                if rolle:
+                    fund["rolle"] = rolle
+                break
+        else:
+            neu = {"text": wert, "typ": typ, "quelle": "von Hand", "aktiv": True}
+            if rolle:
+                neu["rolle"] = rolle
+            zustand["lv"]["funde"].append(neu)
+        lv_neu_berechnen()
+        status(f"„{wert}“ als {lv_art_wahl.get()} hinzugefügt.")
+
+    def lv_oeffnen():
+        if zustand["laeuft"]:
+            if zustand["lv"]["laeuft"]:
+                abbrechen()
+            return
+        from tkinter import filedialog
+        pfad = filedialog.askopenfilename(
+            parent=wurzel, title="Lebenslauf öffnen",
+            filetypes=[("Lebensläufe", "*.pdf *.docx *.doc *.rtf *.odt"), ("Alle Dateien", "*.*")])
+        if not pfad:
+            return
+        modell = modell_wahl.get()
+        if not modell:
+            modelle_aktualisieren()
+            modell = modell_wahl.get()
+            if not modell:
+                return
+        zustand["laeuft"] = zustand["lv"]["laeuft"] = True
+        zustand["start"] = time.perf_counter()
+        zustand["abbruch"] = abbruch = Abbruch()
+        zustand["abschnitt"] = None
+        zustand["lv"]["phase"] = "word"
+        knopf_lv.configure(state="disabled", text="Word liest …")
+        knopf_bereinigen.configure(state="disabled")
+        knopf_entwurf.configure(state="disabled")
+        lv_datei.configure(text=os.path.basename(pfad))
+
+        def arbeiten():
+            def fortschritt(nummer, anzahl):
+                zustand["abschnitt"] = (nummer, anzahl)
+            try:
+                text = lebenslauf_lesen(pfad)
+                lv_meldungen.put(("text", text))
+                lv_meldungen.put(("ok", lebenslauf_durchlauf(modell, text, abbruch, fortschritt)))
+            except AbgebrochenFehler:
+                lv_meldungen.put(("abgebrochen", None))
+            except urllib.error.URLError:
+                lv_meldungen.put(("fehler", "Ollama antwortet nicht. Ein Klick auf ↻ startet es."))
+            except (RuntimeError, OSError, ValueError) as fehler:
+                lv_meldungen.put(("fehler", str(fehler)))
+
+        threading.Thread(target=arbeiten, daemon=True).start()
+        lv_uhr(modell)
+
+    def lv_fertig():
+        schnecke_verstecken()
+        welle_setzen(0.0)
+        zustand["laeuft"] = zustand["lv"]["laeuft"] = False
+        knopf_lv.configure(state="normal", text="Lebenslauf öffnen")
+        knopf_bereinigen.configure(state="normal")
+        knopf_entwurf.configure(state="normal")
+
+    def lv_uhr(modell):
+        try:
+            art, wert = lv_meldungen.get_nowait()
+        except queue.Empty:
+            sekunden = time.perf_counter() - zustand["start"]
+            if zustand["lv"]["phase"] == "word":
+                status(f"Word liest den Lebenslauf … {zahl(sekunden)} s")
+            elif not zustand["abbruch"].abgebrochen:
+                nummer, anzahl = zustand.get("abschnitt") or (1, 1)
+                teil = f"Abschnitt {nummer} von {anzahl} · " if anzahl > 1 else ""
+                status(f"{modell} sucht die Angaben zur Person … {teil}{zahl(sekunden)} s")
+            schnecke_zeigen(int(sekunden * 4))
+            welle_setzen(sekunden * 3)
+            wurzel.after(250, lambda: lv_uhr(modell))
+            return
+        if art == "text":  # Word ist fertig, jetzt rechnet das Modell
+            zustand["lv"].update(text=wert, funde=[], phase="modell")
+            text_setzen(lv_text, wert)
+            text_setzen(lv_vorschau, "")
+            lv_liste.delete(*lv_liste.get_children())
+            knopf_lv.configure(state="normal", text="Abbrechen")
+            wurzel.after(50, lambda: lv_uhr(modell))
+            return
+        lv_fertig()
+        if art == "abgebrochen" or zustand["abbruch"].abgebrochen:
+            status("Abgebrochen. Der Lebenslauf ist gelesen, aber noch nicht geprüft.")
+            return
+        if art == "fehler":
+            status(wert, warnung=True)
+            return
+        zustand["lv"]["funde"] = sorted(
+            wert["funde"], key=lambda f: wert["text"].find(f["text"]) % (len(wert["text"]) + 1))
+        lv_neu_berechnen()
+        eintraege = mess_eintraege(modell, wert)
+        eintraege.append((f"{len(wert['funde'])} Angaben", False))
+        if wert["netz_anzahl"]:
+            eintraege.append((f"{wert['netz_anzahl']} davon Sicherheitsnetz", True))
+        if wert["abschnitte"] > 1:
+            eintraege.append((f"{wert['abschnitte']} Abschnitte", False))
+        schildchen_zeigen(eintraege)
+
     original.bind("<Control-Return>", lambda _e: (bereinigen(), "break")[1])
     antwort.bind("<Control-Return>", lambda _e: (einsetzen(), "break")[1])
 
@@ -2366,6 +2971,11 @@ def main():
                                                "Klicken Sie dazu auf „Bereinigen“.",
                                 hoehe_figur=78, rely=0.55)
     LeerHinweis(echt, "taube", "Hier kommt die Antwort mit den echten Angaben zurück.")
+    LeerHinweis(lv_text, "fuchs", "Öffnen Sie einen Lebenslauf (PDF oder Word). "
+                                  "Name, Anschrift, Telefon, Geburtsdatum und Kontakte werden "
+                                  "ersetzt, Stationen und Ausbildung bleiben stehen.")
+    LeerHinweis(lv_vorschau, "pinguin", "Hier erscheint der pseudonymisierte Lebenslauf. "
+                                        "Lesen Sie ihn vor dem Weitergeben gegen.")
     LeerHinweis(antwort, "eichhoernchen", "Fügen Sie hier die Antwort der Cloud-KI "
                                           "mit den Platzhaltern ein – oder lassen Sie "
                                           "das lokale Modell einen Entwurf schreiben.")
