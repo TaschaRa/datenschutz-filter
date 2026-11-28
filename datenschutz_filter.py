@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -888,6 +889,54 @@ def figur(name, hoehe):
     return _FIGURBILDER[schluessel]
 
 
+def ollama_symbol(hoehe):
+    """Das Lama-Symbol aus der Ollama-Installation, sauber verkleinert.
+
+    Wird nur angezeigt, nicht mitgeliefert: Es ist das Zeichen von Ollama und
+    kommt deshalb direkt aus deren Ordner. Fehlt es, gibt es None zurück.
+    """
+    try:
+        pfad = os.path.join(os.path.dirname(ollama_pfade()[0]), "app.ico")
+        with open(pfad, "rb") as datei:
+            roh = datei.read()
+        anzahl = struct.unpack_from("<H", roh, 4)[0]
+        eintraege = [struct.unpack_from("<BBBBHHII", roh, 6 + 16 * i) for i in range(anzahl)]
+        groesste = max(eintraege, key=lambda e: e[0] or 256)
+        daten = roh[groesste[7]:groesste[7] + groesste[6]]
+        if not daten.startswith(b"\x89PNG"):
+            return None
+        gross = tk.PhotoImage(data=daten)
+        zeilen = [gross.tk.splitlist(z) for z in gross.tk.splitlist(
+            gross.tk.call(gross, "data", "-format", "default -colorformat rgba"))]
+    except (OSError, struct.error, ValueError, tk.TclError):
+        return None
+    gh, gb = len(zeilen), len(zeilen[0])
+    kh, kb = hoehe, max(1, round(hoehe * gb / gh))
+    ausgabe = []
+    for y in range(kh):
+        y0, y1 = y * gh // kh, max(y * gh // kh + 1, (y + 1) * gh // kh)
+        zeile = []
+        for x in range(kb):
+            x0, x1 = x * gb // kb, max(x * gb // kb + 1, (x + 1) * gb // kb)
+            r = g = b = a = 0
+            for zy in range(y0, y1):
+                for farbe in zeilen[zy][x0:x1]:
+                    alpha = int(farbe[7:9], 16)
+                    r += int(farbe[1:3], 16) * alpha
+                    g += int(farbe[3:5], 16) * alpha
+                    b += int(farbe[5:7], 16) * alpha
+                    a += alpha
+            n = (y1 - y0) * (x1 - x0)
+            if a:
+                zeile.append("#%02x%02x%02x%02x" % (r // a, g // a, b // a, round(a / n)))
+            else:
+                zeile.append("#00000000")
+        ausgabe.append("{" + " ".join(zeile) + "}")
+    klein = tk.PhotoImage(width=kb, height=kh)
+    klein.put(" ".join(ausgabe))
+    return klein
+
+
 class LeerHinweis(tk.Canvas):
     """Figur mit kurzem Text mitten in einem leeren Textfeld."""
 
@@ -1640,6 +1689,13 @@ def main():
     bereit_text = tk.Label(bereit_rahmen, text="…", bg=HINTERGRUND, fg=LEISE,
                            font=SCHRIFT_KLEIN, cursor="hand2", anchor="w")
     bereit_text.pack(side="right")
+    lama = ollama_symbol(px(18))  # kleines Ollama-Lama als Hinweis, worum es geht
+    teile_bereit = [bereit_rahmen, bereit_punkt, bereit_text]
+    if lama:
+        lama_bild = tk.Label(bereit_rahmen, image=lama, bg=HINTERGRUND, bd=0, cursor="hand2")
+        lama_bild.image = lama  # Bild festhalten
+        lama_bild.pack(side="right", padx=(0, px(6)))
+        teile_bereit.append(lama_bild)
     bereit_meldungen = queue.Queue()
     zustand["bereit"] = {"art": "", "beschaeftigt": 0}  # Zahl laufender Hintergrundaufgaben
 
@@ -1738,7 +1794,7 @@ def main():
                     bereit_zeigen("schlaeft")
         wurzel.after(300, meldungen_abholen)
 
-    for teil in (bereit_rahmen, bereit_punkt, bereit_text):
+    for teil in teile_bereit:
         teil.bind("<Button-1>", lambda _e: startklar())
     modell_box.bind("<<ComboboxSelected>>",
                     lambda _e: (modell_box.selection_clear(), vorladen(modell_wahl.get())))
