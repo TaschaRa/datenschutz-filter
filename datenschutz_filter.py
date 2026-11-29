@@ -275,7 +275,7 @@ def personen_zusammenfassen(text, funde):
         rest = rest.replace(name, " ")
     vorhanden = {f["text"]: f for f in funde}
     for teil, eigner in sorted(besitzer.items()):
-        if not re.search(_als_wort(teil), rest):
+        if not (re.search(_als_wort(teil), rest) or re.search(_als_wort(teil.upper()), rest)):
             continue
         if len(eigner) == 1:
             name = next(iter(eigner))
@@ -288,6 +288,16 @@ def personen_zusammenfassen(text, funde):
                    "aliase": []}
             funde.append(neu)
             vorhanden[teil] = neu
+    # Dieselben Namen in GROSSBUCHSTABEN (z. B. „MAX MUSTERMANN“ als Überschrift)
+    for fund in funde:
+        if fund["typ"] != "NAME":
+            continue
+        for schreibweise in [fund["text"], *fund["aliase"]]:
+            for treffer in re.finditer(_als_wort(schreibweise), text, re.IGNORECASE):
+                form = treffer.group(0)
+                if (form != schreibweise and form.isupper() and form not in vorhanden
+                        and form not in fund["aliase"]):
+                    fund["aliase"].append(form)
     return funde
 
 
@@ -2309,8 +2319,17 @@ def main():
     kopf_lv = tk.Frame(seite3, bg=HINTERGRUND)
     kopf_lv.grid(row=0, column=0, sticky="ew", pady=(0, px(6)), padx=(0, px(18)))
     beschriftung(kopf_lv, "Lebenslauf", fett=True).pack(side="left")
+    # Rechts: frühere Aufträge (nur bis zum Schließen der App) und Zurücksetzen
+    PillKnopf(kopf_lv, "Zurücksetzen", lambda: lv_zuruecksetzen(), klein=True).pack(
+        side="right", padx=(px(6), 0))
+    lv_verlauf_wahl = tk.StringVar(value="Frühere Aufträge (noch keine)")
+    lv_verlauf_box = ttk.Combobox(kopf_lv, textvariable=lv_verlauf_wahl, state="readonly",
+                                  width=34, font=SCHRIFT)
+    lv_verlauf_box.pack(side="right")
     lv_datei = beschriftung(kopf_lv, "", leise=True)
     lv_datei.pack(side="left", padx=(px(8), 0))
+    LV_VERLAUF_MAX = 10
+    zustand["lv_verlauf"] = []  # neueste zuerst; nur im Arbeitsspeicher
     karte_lv, lv_text = textfeld(seite3, nur_lesen=True)
     karte_lv.grid(row=1, column=0, sticky="nsew", padx=(0, px(18)))
     lv_text.tag_configure("fund", background=MARKIERT)
@@ -3116,7 +3135,8 @@ def main():
         knopf_lv_speichern.configure(state="disabled")
         knopf_lv_ordner.pack_forget()
         lv_hinweis.configure(text=LV_HINWEIS, fg=LEISE)
-        zustand["lv"].update(datei=pfad, funde=[], gespeichert=None)
+        zustand["lv"].update(datei=pfad, funde=[], gespeichert=None, auftrag=None)
+        lv_verlauf_anzeigen()
         lv_datei.configure(text=os.path.basename(pfad))
 
         def arbeiten():
@@ -3154,6 +3174,10 @@ def main():
             return
         if not any(f.get("aktiv", True) for f in lv["funde"]):
             status("Es ist keine Angabe ausgewählt – es gäbe nichts zu ersetzen.", warnung=True)
+            return
+        if not os.path.exists(lv["datei"]):
+            status(f"Die Originaldatei „{os.path.basename(lv['datei'])}“ ist nicht mehr da "
+                   "(verschoben oder gelöscht). Bitte neu öffnen.", warnung=True)
             return
         from tkinter import filedialog, messagebox
         ziel = filedialog.asksaveasfilename(
@@ -3224,6 +3248,9 @@ def main():
             return
         docx, pdf, links, pruefung = wert
         zustand["lv"]["gespeichert"] = docx
+        if zustand["lv"].get("auftrag"):
+            zustand["lv"]["auftrag"]["gespeichert"] = docx
+            lv_verlauf_anzeigen()
         knopf_lv_ordner.pack(side="left", padx=(0, px(6)), before=lv_hinweis)
         reste = {datei: liste for datei, liste in pruefung.items() if liste}
         if reste:
@@ -3245,6 +3272,79 @@ def main():
         datei = zustand["lv"].get("gespeichert")
         if datei and os.path.exists(datei):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(datei)])
+
+    # ---------- Reiter 3: frühere Aufträge (nur im Arbeitsspeicher) und Zurücksetzen ----------
+    def lv_verlauf_titel(auftrag):
+        stand = "gespeichert" if auftrag.get("gespeichert") else "nicht gespeichert"
+        return f"{auftrag['zeit']} · {auftrag['name']} · {stand}"
+
+    def lv_verlauf_anzeigen():
+        verlauf = zustand["lv_verlauf"]
+        lv_verlauf_box.configure(values=[lv_verlauf_titel(a) for a in verlauf])
+        aktuell = zustand["lv"].get("auftrag")
+        if aktuell in verlauf:
+            lv_verlauf_wahl.set(lv_verlauf_titel(aktuell))
+        else:
+            lv_verlauf_wahl.set(f"Frühere Aufträge ({len(verlauf)})" if verlauf
+                                else "Frühere Aufträge (noch keine)")
+
+    def lv_auftrag_merken():
+        """Neuer Auftrag in den Verlauf. Die Fundliste wird geteilt: spätere Häkchen,
+        Ergänzungen und das Speichern landen automatisch auch im Verlauf."""
+        lv = zustand["lv"]
+        auftrag = {"zeit": time.strftime("%H:%M"), "name": os.path.basename(lv["datei"]),
+                   "datei": lv["datei"], "text": lv["text"], "funde": lv["funde"],
+                   "gespeichert": None}
+        zustand["lv_verlauf"].insert(0, auftrag)
+        del zustand["lv_verlauf"][LV_VERLAUF_MAX:]
+        lv["auftrag"] = auftrag
+        lv_verlauf_anzeigen()
+
+    def lv_auftrag_oeffnen(_ereignis=None):
+        lv_verlauf_box.selection_clear()
+        nummer = lv_verlauf_box.current()
+        if zustand["laeuft"]:
+            status("Bitte warten, bis die App fertig ist (oder abbrechen).", warnung=True)
+            lv_verlauf_anzeigen()
+            return
+        if not 0 <= nummer < len(zustand["lv_verlauf"]):
+            return
+        auftrag = zustand["lv_verlauf"][nummer]
+        zustand["lv"].update(text=auftrag["text"], funde=auftrag["funde"], datei=auftrag["datei"],
+                             gespeichert=auftrag["gespeichert"], auftrag=auftrag)
+        text_setzen(lv_text, auftrag["text"])
+        lv_datei.configure(text=auftrag["name"])
+        lv_neu_berechnen()
+        knopf_lv_speichern.configure(state="normal")
+        if auftrag["gespeichert"] and os.path.exists(auftrag["gespeichert"]):
+            knopf_lv_ordner.pack(side="left", padx=(0, px(6)), before=lv_hinweis)
+            lv_hinweis.configure(text="Gespeichert im Ordner „"
+                                      f"{os.path.basename(os.path.dirname(auftrag['gespeichert']))}“",
+                                 fg=LEISE)
+        else:
+            knopf_lv_ordner.pack_forget()
+            lv_hinweis.configure(text=LV_HINWEIS, fg=LEISE)
+        lv_verlauf_anzeigen()
+        status(f"Auftrag von {auftrag['zeit']} wieder geöffnet: {auftrag['name']}")
+
+    lv_verlauf_box.bind("<<ComboboxSelected>>", lv_auftrag_oeffnen)
+
+    def lv_zuruecksetzen():
+        if zustand["laeuft"]:
+            status("Bitte warten, bis die App fertig ist (oder abbrechen).", warnung=True)
+            return
+        zustand["lv"].update(text=None, funde=[], datei=None, gespeichert=None, auftrag=None)
+        text_setzen(lv_text, "")
+        text_setzen(lv_vorschau, "")
+        lv_liste.delete(*lv_liste.get_children())
+        lv_datei.configure(text="")
+        lv_funde_info.configure(text="  Stationen und Ausbildung bleiben stehen")
+        knopf_lv_speichern.configure(state="disabled")
+        knopf_lv_ordner.pack_forget()
+        lv_hinweis.configure(text=LV_HINWEIS, fg=LEISE)
+        lv_verlauf_anzeigen()
+        status("Reiter zurückgesetzt. Frühere Aufträge bleiben in der Auswahl oben, "
+               "bis Sie die App schließen.")
 
     def lv_uhr(modell):
         try:
@@ -3279,6 +3379,7 @@ def main():
         zustand["lv"]["funde"] = sorted(
             wert["funde"], key=lambda f: wert["text"].find(f["text"]) % (len(wert["text"]) + 1))
         lv_neu_berechnen()
+        lv_auftrag_merken()
         knopf_lv_speichern.configure(state="normal" if zustand["lv"]["funde"] else "disabled")
         eintraege = mess_eintraege(modell, wert)
         eintraege.append((f"{len(wert['funde'])} Angaben", False))

@@ -381,6 +381,15 @@ class TestLebenslauf(unittest.TestCase):
         self.assertEqual(reste_finden(inhalt, ["miriam.achterberg@example.com", "Miriam", "Lenz"]),
                          ["miriam.achterberg@example.com", "Miriam"])
 
+    def test_name_in_grossbuchstaben_wird_mit_ersetzt(self):
+        text = "MIRIAM ACHTERBERG\nControllerin\nKontakt: Miriam Achterberg\nGruß, MIRIAM"
+        funde = [{"text": "Miriam Achterberg", "typ": "NAME", "rolle": "kandidat", "aktiv": True}]
+        personen_zusammenfassen(text, funde)
+        lebenslauf_ersatz_setzen(text, funde)
+        neu, _ = lebenslauf_ersetzen(text, funde)
+        self.assertEqual(neu, "Kandidat/in\nControllerin\nKontakt: Kandidat/in\nGruß, Kandidat/in")
+        self.assertIn(("MIRIAM ACHTERBERG", "Kandidat/in"), lebenslauf_ersetzungen(text, funde))
+
     def test_word_text_saeubern(self):
         roh = "Zelle 1\r\x07Zelle 2\r\x07\r\x07Zeile\x0bUmbruch\x0cSeite\x1eWort\xa0Ende"
         self.assertEqual(word_text_saeubern(roh), "Zelle 1\nZelle 2\n\nZeile\nUmbruch\nSeite-Wort Ende")
