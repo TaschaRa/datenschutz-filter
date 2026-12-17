@@ -5,8 +5,22 @@ Lokale Windows-App, die Personenangaben (Namen, Adressen, Bankdaten usw.) in ein
 ## Die drei Reiter
 
 1. **Bereinigen** – Text einfügen, Personenangaben finden lassen, prüfen und durch Platzhalter wie `[NAME_1]` ersetzen.
+
+   ![Reiter „Bereinigen“: Feld für den Originaltext links, gefundene Angaben und bereinigter Text rechts](screenshots/reiter1_bereinigen.webp)
+
+   *Reiter 1: Originaltext, Funde und bereinigter Text.*
+
 2. **Zurückübersetzen** – Antwort der Cloud-KI einfügen; die Platzhalter werden wieder durch die echten Angaben ersetzt.
+
+   ![Reiter „Zurückübersetzen“: Antwort mit Platzhaltern links, Antwort mit echten Angaben rechts](screenshots/reiter2_zurueckuebersetzen.webp)
+
+   *Reiter 2: Antwort der Cloud-KI mit Platzhaltern und mit echten Angaben.*
+
 3. **Lebenslauf** – Lebenslauf öffnen, Angaben zur Person finden und die bereinigte Fassung als Word und PDF speichern.
+
+   ![Reiter „Lebenslauf“: Feld zum Öffnen eines Lebenslaufs links, Angaben zur Person und pseudonymisierte Vorschau rechts](screenshots/reiter3_lebenslauf.webp)
+
+   *Reiter 3: Lebenslauf, Angaben zur Person und pseudonymisierte Vorschau.*
 
 Die Zuordnung Platzhalter → echte Angabe liegt nur im Arbeitsspeicher und wird nicht gespeichert. Die App spricht nur mit Ollama auf diesem Rechner (`127.0.0.1`).
 
